@@ -1,0 +1,24 @@
+# the release environment the HF reference dumps of Unlimited-OCR are made with
+# (llama-mtmd-eval's hf-unlimited extra as uv.lock resolves it on linux/aarch64, 2026-11-28)
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+transformers==4.57.1
+tokenizers==0.22.2
+safetensors==0.8.0
+huggingface-hub==0.36.2
+numpy==2.5.1
+pillow==12.3.0
+einops==0.8.2
+addict==2.4.0
+easydict==1.13
+tqdm==4.68.4
+requests==2.34.2
+# imported by modeling_unlimitedocr.py or its multi-page path
+matplotlib==3.11.0
+pymupdf==1.28.0
+psutil==7.2.2
+# the eval scorer (llama_mtmd_eval.scoring), to score generated_text.txt and release_text.txt
+rapidfuzz==3.14.5
+jiwer==4.0.0
+sacrebleu==2.6.0

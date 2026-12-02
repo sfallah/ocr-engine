@@ -1,0 +1,10 @@
+build*/
+goldens/
+__pycache__/
+*.npy
+.venv/
+.DS_Store
+.cache/
+eval/fox/images/
+eval/fox/gt/
+eval/fox/en_page_ocr.json

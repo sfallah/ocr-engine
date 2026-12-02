@@ -1,0 +1,184 @@
+#include "metal_ctx.h"
+
+#include <cstdlib>
+#include <mach/vm_page_size.h>
+
+#ifndef ENG_KERNEL_DIR
+#define ENG_KERNEL_DIR "backends/metal/kernels"
+#endif
+
+namespace eng {
+
+std::string gpu_arch(gpu * g) { return std::string("metal ") + [g->dev.name UTF8String]; }
+
+gpu * gpu_open(std::string & err) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { err = "no Metal device"; return nullptr; }
+    gpu * g = new gpu;
+    g->dev = dev;
+    g->queue = [dev newCommandQueue];
+    g->bufs.push_back(nil);
+    const char * dir = getenv("ENG_KERNEL_DIR");
+    g->kernel_dir = dir ? dir : ENG_KERNEL_DIR;
+    return g;
+}
+
+void gpu_close(gpu * g) {
+    if (!g) return;
+    gpu_sync(g);
+    delete g;
+}
+
+static gbuf add_buffer(gpu * g, id<MTLBuffer> b) {
+    if (!g->free_ids.empty()) {
+        const uint32_t id = g->free_ids.back();
+        g->free_ids.pop_back();
+        g->bufs[id] = b;
+        return { id, 0 };
+    }
+    g->bufs.push_back(b);
+    return { (uint32_t) g->bufs.size() - 1, 0 };
+}
+
+gbuf gpu_alloc(gpu * g, size_t bytes) {
+    return add_buffer(g, [g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared]);
+}
+
+void gpu_free(gpu * g, gbuf b) {
+    if (b.id == 0) return;
+    gpu_sync(g);
+    g->bufs[b.id] = nil;
+    g->free_ids.push_back(b.id);
+}
+
+void gpu_write(gpu * g, gbuf b, const void * src, size_t bytes) {
+    gpu_sync(g);
+    memcpy((uint8_t *) g->bufs[b.id].contents + b.offset, src, bytes);
+}
+
+void gpu_read(gpu * g, gbuf b, void * dst, size_t bytes) {
+    gpu_sync(g);
+    memcpy(dst, (const uint8_t *) g->bufs[b.id].contents + b.offset, bytes);
+}
+
+void gpu_sync(gpu * g) {
+    if (!g->cb) return;
+    [g->enc endEncoding];
+    [g->cb commit];
+    [g->cb waitUntilCompleted];
+    if (g->cb.status == MTLCommandBufferStatusError) {
+        NSLog(@"Metal command buffer failed: %@", g->cb.error);
+        abort();
+    }
+    g->last_ms = (g->cb.GPUEndTime - g->cb.GPUStartTime) * 1e3;
+    g->enc = nil;
+    g->cb = nil;
+}
+
+double gpu_last_ms(const gpu * g) { return g->last_ms; }
+
+void gpu_record_begin(gpu *) {}
+void gpu_record_end(gpu *) {}
+
+gbuf gpu_map(gpu * g, const gguf_file & f, std::string & err) {
+    const size_t len = (f.size() + vm_page_size - 1) / vm_page_size * vm_page_size;
+    id<MTLBuffer> b = [g->dev newBufferWithBytesNoCopy:(void *) f.base() length:len options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) { err = "cannot bind the model file to the device"; return {}; }
+    return add_buffer(g, b);
+}
+
+id<MTLComputeCommandEncoder> metal_encoder(gpu * g) {
+    if (!g->cb) {
+        g->cb = [g->queue commandBuffer];
+        g->enc = [g->cb computeCommandEncoder];
+    }
+    return g->enc;
+}
+
+id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn) {
+    const std::string key = std::string(file) + ":" + fn;
+    const auto it = g->pipelines.find(key);
+    if (it != g->pipelines.end()) return it->second;
+    id<MTLLibrary> lib = nil;
+    const auto lt = g->libs.find(file);
+    if (lt != g->libs.end()) {
+        lib = lt->second;
+    } else {
+        NSError * e = nil;
+        NSString * path = [NSString stringWithFormat:@"%s/%s", g->kernel_dir.c_str(), file];
+        NSString * src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
+        if (!src) { NSLog(@"cannot read kernel file %@", path); abort(); }
+        MTLCompileOptions * opt = [MTLCompileOptions new];
+        // the reference regime: no reassociation, and exp / sqrt / ... in their precise variants
+        opt.mathMode = MTLMathModeSafe;
+        opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        lib = [g->dev newLibraryWithSource:src options:opt error:&e];
+        if (!lib) { NSLog(@"%s: %@", file, e); abort(); }
+        g->libs[file] = lib;
+    }
+    NSError * e = nil;
+    id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
+    id<MTLComputePipelineState> p = f ? [g->dev newComputePipelineStateWithFunction:f error:&e] : nil;
+    if (!p) { NSLog(@"%s: no kernel %s: %@", file, fn, e); abort(); }
+    g->pipelines[key] = p;
+    return p;
+}
+
+// ---- shared ops, kernels/common.metal
+
+struct GemmArgs { uint32_t n_in, n_out; };
+struct NormArgs { uint32_t c; float eps; };
+struct EwArgs { uint32_t c4, has_bias, act; };
+
+void op_gemm(gpu * g, gbuf x, gweight w, gbuf y, uint32_t n, uint32_t n_in, uint32_t n_out) {
+    if (n_in % 8 || n_out % 64 || (w.type != TENSOR_BF16 && w.type != TENSOR_F32)) { NSLog(@"op_gemm: unsupported shape or weight type"); abort(); }
+    id<MTLComputeCommandEncoder> e = metal_encoder(g);
+    const GemmArgs a = { n_in, n_out };
+    [e setBytes:&a length:sizeof a atIndex:0];
+    const bool bf = w.type == TENSOR_BF16;
+    const uint32_t blocks = rows8(n) / 8;
+    metal_bind(e, g, w.b, 2);
+    if (blocks > 1) {
+        metal_bind(e, g, x, 1); metal_bind(e, g, y, 3);
+        metal_groups(e, metal_pipeline(g, "common.metal", bf ? "gemm_bf16" : "gemm_f32"), blocks / 2, n_out / 32);
+    }
+    if (blocks & 1) {
+        const uint64_t row = (blocks - 1) * 8ull * 4;
+        metal_bind(e, g, { x.id, x.offset + row * n_in }, 1); metal_bind(e, g, { y.id, y.offset + row * n_out }, 3);
+        metal_groups(e, metal_pipeline(g, "common.metal", bf ? "gemm_bf16_tail" : "gemm_f32_tail"), 1, n_out / 64);
+    }
+}
+
+void op_layernorm(gpu * g, gbuf x, gweight gamma, gweight beta, gbuf y, uint32_t n, uint32_t c, float eps) {
+    id<MTLComputeCommandEncoder> e = metal_encoder(g);
+    const NormArgs a = { c, eps };
+    [e setBytes:&a length:sizeof a atIndex:0];
+    metal_bind(e, g, x, 1); metal_bind(e, g, gamma.b, 2); metal_bind(e, g, beta.b, 3); metal_bind(e, g, y, 4);
+    metal_groups(e, metal_pipeline(g, "common.metal", "layernorm"), n);
+}
+
+void op_rmsnorm(gpu * g, gbuf x, gweight gamma, gbuf y, uint32_t n, uint32_t c, float eps) {
+    id<MTLComputeCommandEncoder> e = metal_encoder(g);
+    const NormArgs a = { c, eps };
+    [e setBytes:&a length:sizeof a atIndex:0];
+    metal_bind(e, g, x, 1); metal_bind(e, g, gamma.b, 2); metal_bind(e, g, y, 3);
+    metal_groups(e, metal_pipeline(g, "common.metal", "rmsnorm"), n);
+}
+
+void op_bias_act(gpu * g, gbuf x, gweight bias, gbuf y, uint32_t n, uint32_t c, act_kind act) {
+    id<MTLComputeCommandEncoder> e = metal_encoder(g);
+    const EwArgs a = { c / 4, bias.b.id != 0, act };
+    [e setBytes:&a length:sizeof a atIndex:0];
+    metal_bind(e, g, x, 1); metal_bind(e, g, bias.b.id ? bias.b : x, 2); metal_bind(e, g, y, 3);
+    metal_grid(e, metal_pipeline(g, "common.metal", "bias_act"), c / 4, n);
+}
+
+void op_bias_add(gpu * g, gbuf x, gweight bias, gbuf r, gbuf y, uint32_t n, uint32_t c) {
+    id<MTLComputeCommandEncoder> e = metal_encoder(g);
+    const EwArgs a = { c / 4, bias.b.id != 0, ACT_NONE };
+    [e setBytes:&a length:sizeof a atIndex:0];
+    metal_bind(e, g, x, 1); metal_bind(e, g, bias.b.id ? bias.b : x, 2); metal_bind(e, g, r, 3); metal_bind(e, g, y, 4);
+    metal_grid(e, metal_pipeline(g, "common.metal", "bias_add"), c / 4, n);
+}
+
+} // namespace eng

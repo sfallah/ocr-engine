@@ -1,0 +1,485 @@
+// The decoder on the ops of ops_dec.h: weights, cache and the order of the stages; the kernels are the backend's.
+#include "dec.h"
+#include "ops_dec.h"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace eng {
+
+namespace {
+
+const double ROPE_BASE = 10000.0;   // the file has no rope.freq_base
+
+struct layer_w {
+    gweight  attn_norm, q, k, v, o, ffn_norm;
+    gweight  gate, up, down;               // the dense FFN, or the shared expert of a MoE layer
+    uint32_t n_ff = 0;                     // their width
+    gweight  router, gate_e, up_e, down_e; // MoE layer only
+};
+
+} // namespace
+
+struct decoder {
+    gpu *     g = nullptr;
+    dec_ops * ops = nullptr;
+    uint32_t  n_ctx = 0, n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_ff_exp = 0;
+    uint32_t  win = 0, n_seq = 0;   // sliding window, 0 for none; the longest sequence, n_ctx or with a window the model's context
+    float     eps = 0;
+    bool      keep = false;
+    bool      kv16 = false;   // f16 cache
+    std::vector<layer_w> layers;
+    gweight   tok_embd, out_norm, head, newline, separator;
+
+    gbuf   rope;                 // [n_seq][head_dim / 2] (cos, sin)
+    gbuf   kc, vc;               // [n_layer][dec_rows(n_ctx)][n_embd], keys rotated; f32 or f16
+    gbuf   hn, logits, id, slot1, ban;
+    size_t ban_cap = 0;
+
+    uint32_t          cap = 0;   // rows the scratch below is sized for
+    std::vector<gbuf> scratch;
+    std::vector<gbuf> hid;       // embeddings and layer outputs; two alternate unless all are kept
+    gbuf   slots, xn, q, att, x1, sh, u, gt, xg, down, log, sel, wsel;
+    gbuf   kf, vf;               // f16 cache: the keys and values of a prefill in f32, rounded once stored
+
+    uint32_t n_pos = 0;          // positions of the sequence
+    uint32_t n_ref = 0;          // the first of them keep their rows of the cache, the later ones share the rows after them as a ring
+    uint32_t n_end = 0;          // where the sequence ends
+    int32_t  pending = -1;       // chosen token that is not a position yet
+    bool     warm = false;       // a step ran since the last prefill
+    bool     prof = false;
+    double   prof_ms[DEC_T_COUNT] = {};
+};
+
+namespace {
+
+gbuf at(gbuf b, size_t floats) { return { b.id, b.offset + floats * 4 }; }
+
+gbuf cache(const decoder * d, gbuf c, uint32_t il, uint32_t row) {
+    return { c.id, c.offset + ((size_t) il * dec_rows(d->n_ctx) + row) * d->n_embd * (d->kv16 ? 2 : 4) };
+}
+
+uint32_t cache_row(const decoder * d, uint32_t pos) { return pos < d->n_ref ? pos : d->n_ref + (pos - d->n_ref) % (d->n_ctx - d->n_ref); }
+
+// A sequence whose first n_ref positions every later one attends to. With a window it may outgrow the cache, if the
+// rows after them hold the window.
+void begin(decoder * d, uint32_t n_ref) {
+    d->n_ref = std::min(n_ref, d->n_ctx);
+    d->n_end = d->win && d->n_ctx - d->n_ref >= d->win ? d->n_seq : d->n_ctx;
+}
+
+gbuf hidden(const decoder * d, uint32_t i) { return d->hid[d->keep ? i : i & 1]; }
+
+void mark(decoder * d, dec_stage s) {
+    if (!d->prof) return;
+    gpu_sync(d->g);
+    d->prof_ms[s] += gpu_last_ms(d->g);
+}
+
+void reserve(decoder * d, uint32_t n) {
+    if (n <= d->cap) return;
+    gpu * g = d->g;
+    for (gbuf b : d->scratch) gpu_free(g, b);
+    d->scratch.clear();
+    auto buf = [&](size_t floats) { d->scratch.push_back(gpu_alloc(g, floats * 4)); return d->scratch.back(); };
+    const size_t c = d->n_embd, rows = dec_rows(n), grouped = dec_grouped_rows(d->ops, n), picks = (size_t) n * d->n_used;
+    size_t wide = grouped * d->n_ff_exp;
+    for (const layer_w & w : d->layers) wide = std::max(wide, rows * w.n_ff);
+    d->hid.clear();
+    for (uint32_t i = 0; i < (d->keep ? d->n_layer + 1 : 2); i++) d->hid.push_back(buf(rows * c));
+    d->slots = buf(2 * (size_t) n);
+    d->xn = buf(rows * c); d->q = buf(rows * c); d->att = buf(rows * c); d->x1 = buf(rows * c); d->sh = buf(rows * c);
+    if (d->kv16) { d->kf = buf(rows * c); d->vf = buf(rows * c); }
+    d->u = buf(wide); d->gt = buf(wide);
+    d->xg = buf(grouped * c); d->down = buf(grouped * c);
+    d->log = buf((size_t) n * d->n_expert);
+    d->sel = buf(picks); d->wsel = buf(picks);
+    dec_ops_reserve(d->ops, n);
+    d->cap = n;
+}
+
+void embed_slots(decoder * d, gbuf slots, gbuf global, gbuf tiles, gbuf y, uint32_t n) {
+    op_dec_embed(d->ops, slots, d->tok_embd, global, tiles, d->newline, d->separator, y, n);
+    mark(d, DEC_T_EMBED);
+}
+
+void embed(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, gbuf y) {
+    std::vector<uint32_t> s;
+    for (const prompt_slot & p : plan.slots) { s.push_back(p.kind); s.push_back((uint32_t) p.index); }
+    gpu_write(d->g, d->slots, s.data(), s.size() * 4);
+    embed_slots(d, d->slots, global, tiles, y, (uint32_t) plan.slots.size());
+}
+
+void attn_core(decoder * d, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32_t pos0, uint32_t n_ref, uint32_t ring, bool kv16) {
+    const uint32_t lim = d->win ? n_ref + d->win : UINT32_MAX;   // keys of a query at most
+    op_dec_attn(d->ops, q, k, v, y, n, pos0, n_ref, lim, ring, kv16);
+}
+
+void attend(decoder * d, uint32_t il, gbuf r, gbuf y, uint32_t n, uint32_t pos0);
+
+// y = (r +) the attention of layer il over the normed rows xn, which become positions pos0.. of the cache
+void attention(decoder * d, uint32_t il, gbuf xn, gbuf r, gbuf y, uint32_t n, uint32_t pos0) {
+    const layer_w & w = d->layers[il];
+    const uint32_t c = d->n_embd;
+    const uint32_t row = cache_row(d, pos0);
+    const gbuf kc = cache(d, d->kc, il, row), vc = cache(d, d->vc, il, row);
+    const gbuf k = d->kv16 ? d->kf : kc, v = d->kv16 ? d->vf : vc;
+    op_dec_linear(d->ops, xn, w.q, d->q, {}, n, c, c);
+    op_dec_linear(d->ops, xn, w.k, k, {}, n, c, c);
+    op_dec_linear(d->ops, xn, w.v, v, {}, n, c, c);
+    op_dec_rope(d->ops, d->rope, d->q, k, n, pos0);
+    if (d->kv16) op_dec_store_kv(d->ops, k, v, kc, vc, n);
+    mark(d, DEC_T_QKV);
+    attend(d, il, r, y, n, pos0);
+}
+
+// y = (r +) the attention of layer il over the cache, the queries in d->q, positions pos0.. With an f16 cache a
+// prefill (from position 0, its rows in position order) reads its own keys and values in f32, rounded as stored: the
+// values a decode step reads from the cache.
+void attend(decoder * d, uint32_t il, gbuf r, gbuf y, uint32_t n, uint32_t pos0) {
+    const layer_w & w = d->layers[il];
+    const uint32_t c = d->n_embd;
+    const bool own = d->kv16 && n > 1;
+    attn_core(d, d->q, own ? d->kf : cache(d, d->kc, il, 0), own ? d->vf : cache(d, d->vc, il, 0), d->att, n, pos0, d->n_ref,
+              std::max(d->n_ctx - d->n_ref, 1u), d->kv16 && !own);
+    mark(d, DEC_T_ATTN);
+    op_dec_linear(d->ops, d->att, w.o, y, r, n, c, c);
+    mark(d, DEC_T_ATTN_OUT);
+}
+
+// y = (r +) down(silu(gate xn) * (up xn)) with the dense matrices of the layer
+void dense_ffn(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t n) {
+    const uint32_t c = d->n_embd;
+    if (n == 1) {
+        op_dec_ffn_in_step(d->ops, xn, w.up, w.gate, w.up, w.gate, d->sel, d->gt, c, w.n_ff, 0, 1);
+    } else {
+        op_dec_linear(d->ops, xn, w.up, d->u, {}, n, c, w.n_ff);
+        op_dec_linear(d->ops, xn, w.gate, d->gt, {}, n, c, w.n_ff);
+        op_dec_swiglu(d->ops, d->gt, d->u, d->gt, n, w.n_ff);
+    }
+    mark(d, DEC_T_FFN_IN);
+    op_dec_linear(d->ops, d->gt, w.down, y, r, n, w.n_ff, c);
+    mark(d, DEC_T_FFN_OUT);
+}
+
+// down = the selected experts of a prefill, on the selections grouped by expert
+void routed(decoder * d, const layer_w & w, gbuf xn, gbuf sel, uint32_t n) {
+    op_dec_group(d->ops, xn, sel, d->xg, n);
+    mark(d, DEC_T_ROUTE);
+    op_dec_routed_in(d->ops, d->xg, w.up_e, w.gate_e, d->u, d->gt, n);
+    mark(d, DEC_T_FFN_IN);
+    op_dec_routed_out(d->ops, d->gt, w.down_e, d->down, n);
+    mark(d, DEC_T_FFN_OUT);
+}
+
+// y = (r +) the weighted sum of down (+ sh)
+void mix(decoder * d, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint32_t n) {
+    op_dec_mix(d->ops, d->down, wsel, sh, r, y, n);
+    mark(d, DEC_T_FFN_OUT);
+}
+
+// y = (r +) routed experts + shared expert, the router run already
+void moe_routed(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t n) {
+    const uint32_t c = d->n_embd, f = d->n_ff_exp;
+    if (n > 1) {
+        routed(d, w, xn, d->sel, n);
+        dense_ffn(d, w, xn, {}, d->sh, n);
+        mix(d, d->wsel, d->sh, r, y, n);
+        return;
+    }
+    mark(d, DEC_T_ROUTE);
+    op_dec_ffn_in_step(d->ops, xn, w.up_e, w.gate_e, w.up, w.gate, d->sel, d->gt, c, f, d->n_used, d->n_used + w.n_ff / f);
+    mark(d, DEC_T_FFN_IN);
+    op_dec_moe_out_step(d->ops, d->gt, w.down_e, w.down, d->sel, d->wsel, r, y, f, w.n_ff);
+    mark(d, DEC_T_FFN_OUT);
+}
+
+void moe(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t n) {
+    op_dec_router(d->ops, xn, w.router, d->log, d->sel, d->wsel, n);
+    moe_routed(d, w, xn, r, y, n);
+}
+
+// A decode step fuses each norm with the op after it; the backend gives the same bits either way.
+void layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t pos0) {
+    const layer_w & w = d->layers[il];
+    if (n == 1) {
+        const uint32_t r = cache_row(d, pos0);
+        op_dec_attn_in_step(d->ops, x, w.attn_norm, d->xn, w.q, w.k, w.v, d->rope, d->q, cache(d, d->kc, il, r), cache(d, d->vc, il, r), pos0);
+        mark(d, DEC_T_QKV);
+        attend(d, il, x, d->x1, n, pos0);
+    } else {
+        op_dec_rmsnorm(d->ops, x, w.attn_norm, d->xn, n);
+        attention(d, il, d->xn, x, d->x1, n, pos0);
+    }
+    if (w.router.b.id) {
+        op_dec_norm_router(d->ops, d->x1, w.ffn_norm, d->xn, w.router, d->log, d->sel, d->wsel, n);
+        moe_routed(d, w, d->xn, d->x1, y, n);
+    } else {
+        op_dec_rmsnorm(d->ops, d->x1, w.ffn_norm, d->xn, n);
+        dense_ffn(d, w, d->xn, d->x1, y, n);
+    }
+}
+
+// n positions from pos0 on, embeddings in hidden(0); leaves the logits of the last one
+void forward(decoder * d, uint32_t n, uint32_t pos0) {
+    for (uint32_t il = 0; il < d->n_layer; il++) layer(d, il, hidden(d, il), hidden(d, il + 1), n, pos0);
+    op_dec_norm_linear_step(d->ops, at(hidden(d, d->n_layer), (size_t) (n - 1) * d->n_embd), d->out_norm, d->hn, d->head, d->logits, d->n_vocab);
+    mark(d, DEC_T_HEAD);
+    d->n_pos = pos0 + n;
+}
+
+} // namespace
+
+decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file & mm, gbuf mm_buf, uint32_t n_ctx, bool keep_stages, std::string & err,
+                   bool kv_f16) {
+    std::string_view arch;
+    int64_t n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_dense = 0, n_ff = 0, n_ff_exp = 0, n_shared = 0;
+    float eps = 0;
+    lm.get_str("general.architecture", arch);
+    const std::string p = std::string(arch) + ".";
+    if (!lm.get_int(p + "block_count", n_layer) || !lm.get_int(p + "embedding_length", n_embd) || !lm.get_int(p + "attention.head_count", n_head) ||
+        !lm.get_int(p + "vocab_size", n_vocab) || !lm.get_int(p + "expert_count", n_expert) || !lm.get_int(p + "expert_used_count", n_used) ||
+        !lm.get_int(p + "leading_dense_block_count", n_dense) || !lm.get_int(p + "feed_forward_length", n_ff) ||
+        !lm.get_int(p + "expert_feed_forward_length", n_ff_exp) || !lm.get_int(p + "expert_shared_count", n_shared) ||
+        !lm.get_f32(p + "attention.layer_norm_rms_epsilon", eps)) {
+        err = "the language model lacks a hyperparameter of the decoder";
+        return nullptr;
+    }
+    // a window bounds the cache, so the sequence may be as long as the model's context
+    int64_t window = 0, n_seq = n_ctx;
+    lm.get_int(p + "attention.sliding_window", window);
+    if (window > 0 && !lm.get_int(p + "context_length", n_seq)) {
+        err = "the language model has a sliding window but no context length";
+        return nullptr;
+    }
+    // what the kernels assume: whole chains and tiles, two experts per lane of the top-k, a head of 32-value tiles
+    const int64_t n_ffs = n_shared * n_ff_exp, hd = n_head > 0 ? n_embd / n_head : 0;
+    if (n_ctx == 0 || n_layer < 1 || n_embd % 64 || n_ff % 64 || n_ff_exp % 64 || n_ffs % n_ff_exp || n_ffs == 0 || n_vocab % 32 || n_expert != 64 ||
+        n_used < 1 || n_used > 7 || hd * n_head != n_embd || hd % 32 || window < 0 || n_seq < 1) {
+        err = "the language model has a shape the decoder does not support";
+        return nullptr;
+    }
+
+    decoder * d = new decoder;
+    d->g = g;
+    d->n_ctx = (uint32_t) std::min<int64_t>(n_ctx, n_seq); d->n_layer = (uint32_t) n_layer; d->n_embd = (uint32_t) n_embd; d->n_head = (uint32_t) n_head; d->n_vocab = (uint32_t) n_vocab;
+    d->n_expert = (uint32_t) n_expert; d->n_used = (uint32_t) n_used; d->n_ff_exp = (uint32_t) n_ff_exp;
+    d->win = (uint32_t) window; d->n_seq = (uint32_t) n_seq;
+    d->eps = eps;
+    d->keep = keep_stages;
+    d->kv16 = kv_f16;
+
+    const uint64_t c = n_embd;
+    auto tensor = [&](const gguf_file & f, gbuf file, const std::string & name, uint32_t type, std::vector<uint64_t> dims) -> gweight {
+        const gguf_tensor * t = f.tensor(name);
+        if (!t || t->type != type || (t->dims != dims && !(dims.size() == 1 && t->count() == dims[0]))) {
+            if (err.empty()) err = "tensor " + name + " is missing or has an unexpected type or shape";
+            return {};
+        }
+        return gpu_tensor(file, *t);
+    };
+    auto mat = [&](const std::string & name, uint64_t n_in, uint64_t n_out) { return tensor(lm, lm_buf, name, TENSOR_BF16, { n_in, n_out }); };
+    err.clear();
+    for (int64_t il = 0; il < n_layer; il++) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        const bool moe = il >= n_dense;
+        const char * sfx = moe ? "_shexp.weight" : ".weight";
+        layer_w w;
+        w.attn_norm = tensor(lm, lm_buf, b + "attn_norm.weight", TENSOR_F32, { c });
+        w.q = mat(b + "attn_q.weight", c, c);
+        w.k = mat(b + "attn_k.weight", c, c);
+        w.v = mat(b + "attn_v.weight", c, c);
+        w.o = mat(b + "attn_output.weight", c, c);
+        w.ffn_norm = tensor(lm, lm_buf, b + "ffn_norm.weight", TENSOR_F32, { c });
+        w.n_ff = (uint32_t) (moe ? n_ffs : n_ff);
+        w.gate = mat(b + "ffn_gate" + sfx, c, w.n_ff);
+        w.up = mat(b + "ffn_up" + sfx, c, w.n_ff);
+        w.down = mat(b + "ffn_down" + sfx, w.n_ff, c);
+        if (moe) {
+            w.router = tensor(lm, lm_buf, b + "ffn_gate_inp.weight", TENSOR_F32, { c, (uint64_t) n_expert });
+            w.gate_e = tensor(lm, lm_buf, b + "ffn_gate_exps.weight", TENSOR_BF16, { c, (uint64_t) n_ff_exp, (uint64_t) n_expert });
+            w.up_e = tensor(lm, lm_buf, b + "ffn_up_exps.weight", TENSOR_BF16, { c, (uint64_t) n_ff_exp, (uint64_t) n_expert });
+            w.down_e = tensor(lm, lm_buf, b + "ffn_down_exps.weight", TENSOR_BF16, { (uint64_t) n_ff_exp, c, (uint64_t) n_expert });
+        }
+        d->layers.push_back(w);
+    }
+    d->tok_embd = mat("token_embd.weight", c, n_vocab);
+    d->head = mat("output.weight", c, n_vocab);
+    d->out_norm = tensor(lm, lm_buf, "output_norm.weight", TENSOR_F32, { c });
+    d->newline = tensor(mm, mm_buf, "v.image_newline", TENSOR_F32, { c });
+    d->separator = tensor(mm, mm_buf, "v.view_seperator", TENSOR_F32, { c });
+    if (!err.empty()) { delete d; return nullptr; }
+
+    // Angles in double from the definition, pos * base^(-j / half), then cos and sin rounded once to f32: the
+    // table is the float64 reference rounded to f32.
+    const uint32_t half = (uint32_t) hd / 2;
+    std::vector<float> tab((size_t) n_seq * half * 2);
+    for (uint32_t pos = 0; pos < n_seq; pos++) {
+        for (uint32_t j = 0; j < half; j++) {
+            const double ang = pos * std::pow(ROPE_BASE, -(double) j / half);
+            tab[((size_t) pos * half + j) * 2] = (float) std::cos(ang);
+            tab[((size_t) pos * half + j) * 2 + 1] = (float) std::sin(ang);
+        }
+    }
+    d->rope = gpu_alloc(g, tab.size() * 4);
+    gpu_write(g, d->rope, tab.data(), tab.size() * 4);
+
+    const size_t cache_bytes = (size_t) n_layer * dec_rows(d->n_ctx) * c * (kv_f16 ? 2 : 4);
+    d->kc = gpu_alloc(g, cache_bytes);
+    d->vc = gpu_alloc(g, cache_bytes);
+    d->hn = gpu_alloc(g, c * 4);
+    d->logits = gpu_alloc(g, (size_t) n_vocab * 4);
+    d->id = gpu_alloc(g, 4);
+    d->slot1 = gpu_alloc(g, 8);
+    d->ban = gpu_alloc(g, 4);
+    d->ops = dec_ops_open(g, { d->n_embd, d->n_head, d->n_expert, d->n_used, d->n_ff_exp, d->eps, kv_f16 });
+    reserve(d, 1);
+    return d;
+}
+
+void dec_close(decoder * d) {
+    if (!d) return;
+    gpu * g = d->g;
+    for (gbuf b : d->scratch) gpu_free(g, b);
+    for (gbuf b : { d->rope, d->kc, d->vc, d->hn, d->logits, d->id, d->slot1, d->ban }) gpu_free(g, b);
+    dec_ops_close(d->ops);
+    delete d;
+}
+
+uint32_t dec_n_embd(const decoder * d) { return d->n_embd; }
+uint32_t dec_n_vocab(const decoder * d) { return d->n_vocab; }
+uint32_t dec_n_layer(const decoder * d) { return d->n_layer; }
+uint32_t dec_n_max(const decoder * d) { return d->n_end; }
+
+void dec_reserve(decoder * d, uint32_t n) { reserve(d, std::min(n, d->n_ctx)); }
+
+bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, std::string & err) {
+    return dec_prefill_forced(d, plan, global, tiles, (uint32_t) plan.slots.size(), err);
+}
+
+bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err) {
+    const size_t n = plan.slots.size();
+    if (n == 0 || n > d->n_ctx) { err = "the prompt has " + std::to_string(n) + " positions, the context holds " + std::to_string(d->n_ctx); return false; }
+    for (const prompt_slot & s : plan.slots) {
+        const bool ok = s.index >= 0 &&
+                        (s.kind == SLOT_TOKEN ? (uint32_t) s.index < d->n_vocab :
+                         s.kind == SLOT_GLOBAL ? global.id != 0 && s.index < plan.n_global * plan.n_global :
+                         s.kind == SLOT_LOCAL ? tiles.id != 0 : s.kind == SLOT_NEWLINE || s.kind == SLOT_SEPARATOR);
+        if (!ok) {
+            err = s.kind == SLOT_LOCAL && tiles.id == 0 ? "the prompt has tile features but no tile buffer was given" : "the prompt has a slot outside its sources";
+            return false;
+        }
+    }
+    reserve(d, (uint32_t) n);
+    begin(d, n_ref);
+    embed(d, plan, global, tiles, hidden(d, 0));
+    forward(d, (uint32_t) n, 0);
+    d->pending = -1;
+    d->warm = false;
+    return true;
+}
+
+int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
+    gpu * g = d->g;
+    if (n_banned > d->ban_cap) {
+        gpu_free(g, d->ban);
+        d->ban_cap = 2 * n_banned;
+        d->ban = gpu_alloc(g, d->ban_cap * 4);
+    }
+    if (n_banned) gpu_write(g, d->ban, banned, n_banned * 4);
+    // a step is recorded once the step before it made the allocations a step needs
+    const bool record = d->pending >= 0 && d->warm && !d->prof;
+    if (d->pending >= 0) {
+        if (d->n_pos == d->n_end) return -1;
+        const uint32_t slot[2] = { SLOT_TOKEN, (uint32_t) d->pending };
+        gpu_write(g, d->slot1, slot, sizeof slot);
+        if (record) gpu_record_begin(g);
+        embed_slots(d, d->slot1, {}, {}, hidden(d, 0), 1);
+        forward(d, 1, d->n_pos);
+        d->warm = true;
+    }
+    op_dec_argmax(d->ops, d->logits, d->ban, (uint32_t) n_banned, d->id, d->n_vocab);
+    mark(d, DEC_T_ARGMAX);
+    if (record) gpu_record_end(g);
+    gpu_read(g, d->id, &d->pending, 4);
+    return d->pending;
+}
+
+void dec_rewind(decoder * d, int32_t token) {
+    d->n_pos--;
+    d->pending = token;
+}
+
+gbuf dec_logits(decoder * d) { return d->logits; }
+gbuf dec_hidden(decoder * d, uint32_t il) { return d->hid[il + 1]; }
+gbuf dec_cache(decoder * d, uint32_t il, bool values) { return cache(d, values ? d->vc : d->kc, il, 0); }
+uint32_t dec_cache_row(const decoder * d, uint32_t pos) { return cache_row(d, pos); }
+gbuf dec_picks(decoder * d) { return d->sel; }
+
+void dec_embed(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, gbuf y) {
+    reserve(d, (uint32_t) plan.slots.size());
+    embed(d, plan, global, tiles, y);
+}
+
+void dec_linear(decoder * d, uint32_t il, dec_weight w, gbuf x, gbuf y, uint32_t n) {
+    const layer_w & l = d->layers[il];
+    op_dec_linear(d->ops, x, w == DEC_ATTN_Q ? l.q : w == DEC_ATTN_K ? l.k : w == DEC_ATTN_V ? l.v : l.o, y, {}, n, d->n_embd, d->n_embd);
+}
+
+void dec_rope(decoder * d, gbuf x, uint32_t n) { op_dec_rope(d->ops, d->rope, x, {}, n, 0); }
+
+void dec_attn_core(decoder * d, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32_t n_ref) {
+    attn_core(d, q, k, v, y, n, 0, std::min(n_ref, n), UINT32_MAX, false);
+}
+
+void dec_attn(decoder * d, uint32_t il, gbuf xn, gbuf y, uint32_t n, uint32_t n_ref) {
+    reserve(d, n);
+    begin(d, n_ref);
+    attention(d, il, xn, {}, y, n, 0);
+}
+
+void dec_ffn(decoder * d, uint32_t il, gbuf xn, gbuf y, uint32_t n) {
+    reserve(d, n);
+    dense_ffn(d, d->layers[il], xn, {}, y, n);
+}
+
+void dec_router(decoder * d, uint32_t il, gbuf xn, gbuf logits, gbuf ids, gbuf w, uint32_t n) {
+    op_dec_router(d->ops, xn, d->layers[il].router, logits, ids, w, n);
+}
+
+void dec_routed(decoder * d, uint32_t il, gbuf xn, gbuf ids, gbuf w, gbuf y, uint32_t n) {
+    reserve(d, n);
+    routed(d, d->layers[il], xn, ids, n);
+    mix(d, w, {}, {}, y, n);
+}
+
+void dec_moe(decoder * d, uint32_t il, gbuf xn, gbuf y, uint32_t n) {
+    reserve(d, n);
+    moe(d, d->layers[il], xn, {}, y, n);
+}
+
+void dec_layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t n_ref) {
+    reserve(d, n);
+    begin(d, n_ref);
+    layer(d, il, x, y, n, 0);
+}
+
+void dec_final_norm(decoder * d, gbuf x, gbuf y, uint32_t n) { op_dec_rmsnorm(d->ops, x, d->out_norm, y, n); }
+
+void dec_head(decoder * d, gbuf x, gbuf logits, uint32_t n) { op_dec_linear(d->ops, x, d->head, logits, {}, n, d->n_embd, d->n_vocab); }
+
+void dec_profile(decoder * d, bool on) {
+    d->prof = on;
+    if (on) std::fill(d->prof_ms, d->prof_ms + DEC_T_COUNT, 0.0);
+}
+
+double dec_profile_ms(const decoder * d, dec_stage s) { return d->prof_ms[s]; }
+
+const char * dec_stage_name(dec_stage s) {
+    static const char * const names[DEC_T_COUNT] = { "embedding", "norm + q k v + rope", "attention", "attention output + residual", "norm + router + top-k",
+                                                     "ffn up + gate + silu", "ffn down + sum + residual", "final norm + head", "greedy choice" };
+    return names[s];
+}
+
+} // namespace eng
