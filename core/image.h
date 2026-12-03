@@ -13,7 +13,8 @@ struct image_u8 {
     std::vector<uint8_t> px;   // RGB, rows top to bottom
 };
 
-// infer(base_size, image_size, crop_mode) of the release; the default is its tiled mode
+// infer(base_size, image_size, crop_mode) of the release; the default is the tiled mode of DeepSeek-OCR and
+// Unlimited-OCR. DeepSeek-OCR-2 cuts tiles of 768: its tiled mode is { 1024, 768, true }.
 struct image_mode {
     int  base_size = 1024;
     int  image_size = 640;
@@ -39,13 +40,16 @@ bool image_resize(const image_u8 & src, int w, int h, image_u8 & dst, std::strin
 // PIL ImageOps.pad(src, (size, size), color=(127, 127, 127))
 bool image_pad(const image_u8 & src, int size, image_u8 & dst, std::string & err);
 
-// tile grid dynamic_preprocess(min_num, max_num) picks for an image of this size. The limits of the tile count are
-// the model's: 2 and 9 in DeepSeek-OCR, 2 and 32 in Unlimited-OCR.
-void image_grid(int w, int h, int & cols, int & rows, int min_tiles = 2, int max_tiles = 9);
+// tile grid dynamic_preprocess(min_num, max_num) picks for an image of this size. The limits of the tile count and
+// the side of a tile are the model's: 2 and 9 of 640 in DeepSeek-OCR, 2 and 32 of 640 in Unlimited-OCR, 2 and 6 of
+// 768 in DeepSeek-OCR-2.
+void image_grid(int w, int h, int & cols, int & rows, int min_tiles = 2, int max_tiles = 9, int tile = 640);
 
 // torchvision ToTensor + Normalize(0.5, 0.5): dst is [3, h, w]
 void image_normalize(const image_u8 & src, float * dst);
 
-bool image_preprocess(const image_u8 & img, const image_mode & mode, image_views & out, std::string & err, int min_tiles = 2, int max_tiles = 9);
+// tile is the side of the model's tiles, which is also the largest view the release stretches instead of padding
+bool image_preprocess(const image_u8 & img, const image_mode & mode, image_views & out, std::string & err, int min_tiles = 2, int max_tiles = 9,
+                      int tile = 640);
 
 } // namespace eng

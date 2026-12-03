@@ -16,6 +16,8 @@ struct view_layout {
     int  image_size = 640;     // side of a tile; without crop, side of the only view
     bool crop       = true;
     int  cols = 1, rows = 1;   // tile grid, 1 x 1 means no tiles
+    bool lines      = true;    // a newline ends every image row and the tiles are woven into one grid; DeepSeek-OCR-2
+                               // has neither: tile after tile, then the global view
 };
 
 enum slot_kind : uint8_t { SLOT_TOKEN, SLOT_GLOBAL, SLOT_LOCAL, SLOT_NEWLINE, SLOT_SEPARATOR };

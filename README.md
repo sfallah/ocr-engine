@@ -1,11 +1,11 @@
 # ocr-engine
 
-An inference engine for DeepSeek-OCR and Unlimited-OCR, on Apple Metal and NVIDIA CUDA.
+An inference engine for DeepSeek-OCR, DeepSeek-OCR-2 and Unlimited-OCR, on Apple Metal and NVIDIA CUDA.
 
 The output matches the Hugging Face reference token for token, and it does not depend on the batch size or the load.
 The engine reads the GGUF files that llama.cpp makes for these models.
 
-Work in progress. DeepSeek-OCR-2 and Unlimited-OCR-2 are not supported yet.
+Work in progress. Unlimited-OCR-2 is not supported yet.
 
 ## Requirements
 

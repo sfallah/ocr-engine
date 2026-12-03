@@ -62,17 +62,22 @@ bool build_prompt(int32_t bos, int32_t image_token, const std::vector<int32_t> &
         const int nl = tiles ? queries_per_side(v->image_size) : 0;
         out.n_global = ng;
         out.n_local = nl;
-        // the release puts the tiles first, woven into one grid, then the global view, then the separator
-        for (int y = 0; y < v->rows * nl; y++) {
-            for (int x = 0; x < v->cols * nl; x++) {
-                const int tile = (y / nl) * v->cols + x / nl;
-                add(image_token, SLOT_LOCAL, tile * nl * nl + (y % nl) * nl + x % nl);
+        // the release puts the tiles first, then the global view, then the separator
+        if (v->lines) {   // the tiles woven into one grid, a newline after every row of it and of the global view
+            for (int y = 0; y < v->rows * nl; y++) {
+                for (int x = 0; x < v->cols * nl; x++) {
+                    const int tile = (y / nl) * v->cols + x / nl;
+                    add(image_token, SLOT_LOCAL, tile * nl * nl + (y % nl) * nl + x % nl);
+                }
+                add(image_token, SLOT_NEWLINE, 0);
             }
-            add(image_token, SLOT_NEWLINE, 0);
-        }
-        for (int y = 0; y < ng; y++) {
-            for (int x = 0; x < ng; x++) add(image_token, SLOT_GLOBAL, y * ng + x);
-            add(image_token, SLOT_NEWLINE, 0);
+            for (int y = 0; y < ng; y++) {
+                for (int x = 0; x < ng; x++) add(image_token, SLOT_GLOBAL, y * ng + x);
+                add(image_token, SLOT_NEWLINE, 0);
+            }
+        } else {          // the features as the tower gives them, tile after tile
+            for (int i = 0; i < v->cols * v->rows * nl * nl; i++) add(image_token, SLOT_LOCAL, i);
+            for (int i = 0; i < ng * ng; i++) add(image_token, SLOT_GLOBAL, i);
         }
         add(image_token, SLOT_SEPARATOR, 0);
     }

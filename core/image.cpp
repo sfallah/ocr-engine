@@ -29,10 +29,6 @@ namespace eng {
 
 namespace {
 
-// dynamic_preprocess() default, which infer() does not override
-const int tile_size = 640;
-// infer(): a view of up to this size is the stretched image, a larger one is fitted and padded
-const int stretch_max = 640;
 // int(0.5 * 255) in every channel, so the padding is not exactly zero after normalization
 const uint8_t pad_gray = 127;
 // PIL refuses to open anything larger (twice its MAX_IMAGE_PIXELS)
@@ -438,7 +434,7 @@ bool image_pad(const image_u8 & src, int size, image_u8 & dst, std::string & err
     return true;
 }
 
-void image_grid(int w, int h, int & cols, int & rows, int min_tiles, int max_tiles) {
+void image_grid(int w, int h, int & cols, int & rows, int min_tiles, int max_tiles, int tile_size) {
     const double aspect = (double) w / h;
     double best = INFINITY;
     cols = rows = 1;
@@ -462,17 +458,19 @@ void image_normalize(const image_u8 & src, float * dst) {
     normalize(src, 0, 0, src.w, src.h, dst);
 }
 
-bool image_preprocess(const image_u8 & img, const image_mode & mode, image_views & out, std::string & err, int min_tiles, int max_tiles) {
+// tile_size is the default of the release's dynamic_preprocess(), which infer() does not override. In infer() a
+// view of up to that size is the stretched image, a larger one is fitted and padded.
+bool image_preprocess(const image_u8 & img, const image_mode & mode, image_views & out, std::string & err, int min_tiles, int max_tiles, int tile_size) {
     if (!valid(img)) { err = "preprocess: empty image"; return false; }
     image_views v;
     image_u8 view;
     if (mode.crop_mode) {
-        // the release cuts 640 px tiles whatever image_size says; any other value only breaks its token count
-        if (mode.image_size != tile_size) { err = "preprocess: crop mode needs image_size 640"; return false; }
+        // the release cuts tiles of the model's size whatever image_size says; any other value only breaks its token count
+        if (mode.image_size != tile_size) { err = "preprocess: crop mode needs image_size " + std::to_string(tile_size); return false; }
         // with fewer than two tiles allowed the release can pick a grid of one, which it then does not use
         if (min_tiles < 2 || max_tiles < min_tiles) { err = "preprocess: crop mode needs tile limits 2 <= min <= max"; return false; }
         if (img.w > tile_size || img.h > tile_size) {
-            image_grid(img.w, img.h, v.cols, v.rows, min_tiles, max_tiles);
+            image_grid(img.w, img.h, v.cols, v.rows, min_tiles, max_tiles, tile_size);
             image_u8 grid;
             if (!image_resize(img, v.cols * tile_size, v.rows * tile_size, grid, err)) return false;
             const size_t tile = (size_t) 3 * tile_size * tile_size;
@@ -483,7 +481,7 @@ bool image_preprocess(const image_u8 & img, const image_mode & mode, image_views
             }
         }
         if (!image_pad(img, mode.base_size, view, err)) return false;
-    } else if (mode.image_size <= stretch_max) {
+    } else if (mode.image_size <= tile_size) {
         if (!image_resize(img, mode.image_size, mode.image_size, view, err)) return false;
     } else if (!image_pad(img, mode.image_size, view, err)) {
         return false;

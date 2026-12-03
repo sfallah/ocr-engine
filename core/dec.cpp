@@ -307,8 +307,9 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
     d->tok_embd = mat("token_embd.weight", c, n_vocab);
     d->head = mat("output.weight", c, n_vocab);
     d->out_norm = tensor(lm, lm_buf, "output_norm.weight", TENSOR_F32, { c });
-    d->newline = tensor(mm, mm_buf, "v.image_newline", TENSOR_F32, { c });
     d->separator = tensor(mm, mm_buf, "v.view_seperator", TENSOR_F32, { c });
+    // DeepSeek-OCR-2 has no newline, and no plan of it a newline slot: the binding only has to be valid
+    d->newline = mm.tensor("v.image_newline") ? tensor(mm, mm_buf, "v.image_newline", TENSOR_F32, { c }) : d->separator;
     if (!err.empty()) { delete d; return nullptr; }
 
     // Angles in double from the definition, pos * base^(-j / half), then cos and sin rounded once to f32: the

@@ -1,4 +1,4 @@
-"""Float64 numpy reference of DeepSeek-OCR and Unlimited-OCR, computed from the two GGUF files of a model.
+"""Float64 numpy reference of DeepSeek-OCR, DeepSeek-OCR-2 and Unlimited-OCR, computed from the two GGUF files of a model.
 
 Every stage is a function of arrays and a weight accessor, in the layout the original (HF) code uses,
 so a stage can be run on the HF dump of its own input. Slow and exact by design.
@@ -14,8 +14,15 @@ A view is a square image: the 1024 global view (64x64 SAM grid, 16x16 CLIP grid,
 one view; the tile batch of a page is the same functions on every tile (over_tiles), tiles never interact.
 A tiled page is columns x rows tiles, tile i at column i % columns and row i // columns, plus the global view.
 
-The two models are one architecture with the same tensor names. What differs is read from the files: the tile
-limits of a page (tile_limits) and the sliding window of the language-model attention (lm_window, lm_attn_mask).
+DeepSeek-OCR and Unlimited-OCR are one architecture with the same tensor names. What differs is read from the
+files: the tile limits of a page (tile_limits) and the sliding window of the language-model attention (lm_window,
+lm_attn_mask).
+
+DeepSeek-OCR-2 (is_v2) keeps the SAM encoder and the language model and replaces the CLIP tower by a Qwen2 decoder
+("Qwen2 tower" below): the SAM tokens of a view (896 wide) followed by as many learned queries go through it, the
+rows of the queries are its output and one linear layer projects them. Its tiles are 768 pixels (48x48 and 12x12),
+2 to 6 a page, and the image sequence has no newline vectors: the tiles one after the other, the global view, the
+view separator.
 """
 import math
 import os
@@ -42,6 +49,10 @@ RMS_EPS = 1e-6           # RMSNorm of the language model; deepseek2-ocr.attentio
 # not in the GGUF files
 CLIP_EPS = 1e-5              # pre-LN and both LayerNorms of every CLIP layer (the file only has the 1e-6 above)
 SAM_GLOBAL = (2, 5, 8, 11)   # blocks with global attention; the others run on 14x14 windows
+QWEN_ROPE_BASE = 1000000.0   # rope_theta of the Qwen2 tower of DeepSeek-OCR-2; pairs (j, j + 32) of a head of 64
+QWEN_EPS = 1e-6              # its RMSNorms; equal to the clip.vision.attention.layer_norm_epsilon of the file
+QWEN_QUERIES = {144: 768, 256: 1024}   # SAM tokens of a view -> the view size its query table is named for
+V2_TILE_LIMITS = (2, 6)      # dynamic_preprocess() of DeepSeek-OCR-2; its file has no preproc keys
 ROPE_BASE = 10000.0          # no rope.freq_base key; rope.dimension_count is 0, the rotation covers the whole head
 IMAGE_TOKEN_ID = 128815      # id at the image positions of the prompt, replaced by the image embeddings
 
@@ -88,11 +99,16 @@ class Gguf:
         return a.astype(np.float64)
 
 
+def is_v2(V):
+    """the vision file is DeepSeek-OCR-2's: a Qwen2 tower after the SAM encoder"""
+    return V.kv('clip.projector_type') == 'deepseekocr2'
+
+
 def load(model_dir=MODEL_DIR, mmproj=MMPROJ, lm=LM):
     """-> (vision weights, language model weights)"""
     V, L = Gguf(os.path.join(model_dir, mmproj)), Gguf(os.path.join(model_dir, lm))
     for g, key, want in ((V, 'clip.vision.sam.head_count', SAM_HEADS), (V, 'clip.vision.window_size', SAM_WINDOW),
-                         (V, 'clip.vision.attention.head_count', CLIP_HEADS),
+                         (V, 'clip.vision.attention.head_count', 14 if is_v2(V) else CLIP_HEADS),
                          (V, 'clip.vision.attention.layer_norm_epsilon', np.float32(SAM_EPS)),
                          (L, 'deepseek2-ocr.attention.head_count', LM_HEADS), (L, 'deepseek2-ocr.expert_used_count', MOE_TOP_K),
                          (L, 'deepseek2-ocr.attention.layer_norm_rms_epsilon', np.float32(RMS_EPS))):
@@ -471,13 +487,108 @@ def projector(x, V):
 
 def image_sequence(feat, V):
     """projected features [h*w, 1280] of the single view -> [h*(w+1)+1, 1280]:
-    each grid row followed by the newline vector, then the view separator"""
+    each grid row followed by the newline vector, then the view separator.
+    DeepSeek-OCR-2 has no newline vector: [h*w+1, 1280], the features, then the view separator"""
     n, c = feat.shape
+    if is_v2(V):
+        return np.concatenate([feat, V('v.view_seperator').reshape(1, c)], axis=0)
     side = int(round(math.sqrt(n)))
     assert side * side == n
     newline = np.broadcast_to(V('v.image_newline'), (side, 1, c))
     rows = np.concatenate([feat.reshape(side, side, c), newline], axis=1).reshape(-1, c)
     return np.concatenate([rows, V('v.view_seperator').reshape(1, c)], axis=0)
+
+
+# ---------------------------------------------------------------- Qwen2 tower (DeepSeek-OCR-2)
+
+def qwen_heads(V):
+    """(query heads, key and value heads); a head is 64 wide, query head h uses key head h // (heads / kv heads)"""
+    return int(V.kv('clip.vision.attention.head_count')), int(V.kv('clip.vision.attention.head_count_kv'))
+
+
+def qwen_input(sam_out, V):
+    """SAM output [896, g, g] -> [2 g g, 896]: its tokens row-major, then the g g queries of the view size"""
+    x = chw_to_tokens(sam_out)
+    return np.concatenate([x, V(f'v.resample_query_{QWEN_QUERIES[x.shape[0]]}.weight')], axis=0)
+
+
+def qwen_attn_mask(n_seq):
+    """[n_seq, n_seq] bool, entry [i, j]: row i attends key j. The first half are the image tokens, which see each
+    other; a query sees the image tokens and the queries up to itself. So row i sees the keys before max(n, i + 1)."""
+    i, j = np.arange(n_seq)[:, None], np.arange(n_seq)[None, :]
+    return j < np.maximum(n_seq // 2, i + 1)
+
+
+def qwen_norm1(x, V, i):
+    return rms_norm(x, V(f'v.blk.{i}.ln1.weight'), QWEN_EPS)
+
+
+def qwen_norm2(x, V, i):
+    return rms_norm(x, V(f'v.blk.{i}.ln2.weight'), QWEN_EPS)
+
+
+def qwen_q(xn, V, i):
+    return linear(xn, V(f'v.blk.{i}.attn_q.weight'), V(f'v.blk.{i}.attn_q.bias'))
+
+
+def qwen_k(xn, V, i):
+    return linear(xn, V(f'v.blk.{i}.attn_k.weight'), V(f'v.blk.{i}.attn_k.bias'))
+
+
+def qwen_v(xn, V, i):
+    return linear(xn, V(f'v.blk.{i}.attn_v.weight'), V(f'v.blk.{i}.attn_v.bias'))
+
+
+def qwen_rope(x, n_head):
+    """[n, n_head * 64] -> the same with every head rotated by its row's position 0..n-1"""
+    return merge_heads(rope(split_heads(x, n_head), np.arange(x.shape[0]), QWEN_ROPE_BASE))
+
+
+def qwen_attn_core(q, k, v, heads, kv_heads):
+    """rotated q [n, heads * 64], rotated k and v [n, kv_heads * 64] -> [n, heads * 64] under qwen_attn_mask"""
+    q, k, v = split_heads(q, heads), split_heads(k, kv_heads), split_heads(v, kv_heads)
+    rep = heads // kv_heads
+    return lm_attn_core(q, np.repeat(k, rep, axis=0), np.repeat(v, rep, axis=0), qwen_attn_mask(q.shape[1]))
+
+
+def qwen_sdpa(xn, V, i):
+    """normed input [n, 896] -> the attention before its output projection [n, 896]"""
+    heads, kv_heads = qwen_heads(V)
+    return qwen_attn_core(qwen_rope(qwen_q(xn, V, i), heads), qwen_rope(qwen_k(xn, V, i), kv_heads), qwen_v(xn, V, i), heads, kv_heads)
+
+
+def qwen_attn_out(x, V, i):
+    return linear(x, V(f'v.blk.{i}.attn_out.weight'))
+
+
+def qwen_gate(xn, V, i):
+    return linear(xn, V(f'v.blk.{i}.ffn_gate.weight'))
+
+
+def qwen_up(xn, V, i):
+    return linear(xn, V(f'v.blk.{i}.ffn_up.weight'))
+
+
+def qwen_down(x, V, i):
+    return linear(x, V(f'v.blk.{i}.ffn_down.weight'))
+
+
+def qwen_ffn(xn, V, i):
+    return qwen_down(silu(qwen_gate(xn, V, i)) * qwen_up(xn, V, i), V, i)
+
+
+def qwen_layer(x, V, i):
+    """pre-norm layer on [n, 896]"""
+    x = x + qwen_attn_out(qwen_sdpa(qwen_norm1(x, V, i), V, i), V, i)
+    return x + qwen_ffn(qwen_norm2(x, V, i), V, i)
+
+
+def qwen_final_norm(x, V):
+    return rms_norm(x, V('v.post_ln.weight'), QWEN_EPS)
+
+
+def qwen_n_layers(V):
+    return int(V.kv('clip.vision.block_count'))
 
 
 # ---------------------------------------------------------------- tiles
@@ -498,7 +609,11 @@ def weave_tiles(feat, cols, rows):
 
 def local_sequence(feat, cols, rows, V):
     """tile features [rows * cols, g * g, 1280] -> [rows * g * (cols * g + 1), 1280]:
-    the woven grid, every grid row (all tiles of a tile row side by side) followed by one newline vector"""
+    the woven grid, every grid row (all tiles of a tile row side by side) followed by one newline vector.
+    DeepSeek-OCR-2 does not weave: [rows * cols * g * g, 1280], tile after tile"""
+    if is_v2(V):
+        assert feat.shape[0] == rows * cols
+        return feat.reshape(-1, feat.shape[2])
     grid = weave_tiles(feat, cols, rows)
     newline = np.broadcast_to(V('v.image_newline'), (grid.shape[0], 1, grid.shape[2]))
     return np.concatenate([grid, newline], axis=1).reshape(-1, grid.shape[2])
@@ -510,22 +625,33 @@ def page_sequence(tile_feat, global_feat, cols, rows, V):
     return np.concatenate([local_sequence(tile_feat, cols, rows, V), image_sequence(global_feat, V)], axis=0)
 
 
-def n_image_tokens(cols=1, rows=1, base_grid=16, tile_grid=10):
-    """image positions in the prompt (infer()): 273 for the global view, plus the local rows if the page has tiles"""
+def n_image_tokens(cols=1, rows=1, base_grid=16, tile_grid=10, v2=False):
+    """image positions in the prompt (infer()): 273 for the global view, plus the local rows if the page has tiles.
+    DeepSeek-OCR-2 (tile_grid 12): 257, plus 144 a tile"""
+    if v2:
+        return base_grid * base_grid + 1 + (tile_grid * tile_grid * cols * rows if cols > 1 or rows > 1 else 0)
     n = base_grid * (base_grid + 1) + 1
     return n + (tile_grid * cols + 1) * tile_grid * rows if cols > 1 or rows > 1 else n
 
 
 def tile_limits(V):
-    """(least, most) tiles of a tiled page: clip.vision.preproc_min_tiles and preproc_max_tiles, 2 and 9 without the keys"""
-    return int(V.kv('clip.vision.preproc_min_tiles', 2)), int(V.kv('clip.vision.preproc_max_tiles', 9))
+    """(least, most) tiles of a tiled page: clip.vision.preproc_min_tiles and preproc_max_tiles; without the keys
+    2 and 9, for DeepSeek-OCR-2 2 and 6"""
+    least, most = V2_TILE_LIMITS if is_v2(V) else (2, 9)
+    return int(V.kv('clip.vision.preproc_min_tiles', least)), int(V.kv('clip.vision.preproc_max_tiles', most))
 
 
-def page_grid(width, height, V, tile=640):
+def tile_size(V):
+    """pixels per side of a tile: 640, for DeepSeek-OCR-2 768"""
+    return 768 if is_v2(V) else 640
+
+
+def page_grid(width, height, V, tile=None):
     """(columns, rows) of the tiles of a width x height image, as infer() and dynamic_preprocess() choose them:
-    1 x 1, the single view, if no side is longer than tile. Else, of the grids with least <= columns * rows <= most
-    (tile_limits), the one whose columns / rows is nearest to width / height. The grids are tried as HF lists them
+    1 x 1, the single view, if no side is longer than tile (tile_size). Else, of the grids with least <= columns * rows
+    <= most (tile_limits), the one whose columns / rows is nearest to width / height. The grids are tried as HF lists them
     (a set, sorted by tile count); at equal distance a later grid wins if the image has more than half of its pixels."""
+    tile = tile or tile_size(V)
     if width <= tile and height <= tile:
         return 1, 1
     least, most = tile_limits(V)
@@ -702,7 +828,7 @@ def view_features(pixels, V, trace=None):
     t['sam_neck_out'] = sam_neck(x, V)
     t['sam_net2_out'] = sam_net2(t['sam_neck_out'], V)
     t['sam_net3_out'] = sam_net3(t['sam_net2_out'], V)
-    return clip_features(t['sam_net3_out'], V, t)
+    return (qwen_features if is_v2(V) else clip_features)(t['sam_net3_out'], V, t)
 
 
 def clip_features(sam_out, V, trace=None):
@@ -713,6 +839,19 @@ def clip_features(sam_out, V, trace=None):
     for i in range(clip_n_layers(V)):
         x = t[f'clip_layer_{i:02d}_out'] = clip_layer(x, V, i)
     t['proj_in'] = proj_input(x, sam_out)
+    t['proj_out'] = projector(t['proj_in'], V)
+    return t['proj_out']
+
+
+def qwen_features(sam_out, V, trace=None):
+    """SAM output [896, g, g] of one view -> projected features [g g, 1280]: the Qwen2 tower of DeepSeek-OCR-2 over
+    the SAM tokens and the queries, the rows of the queries after the final norm, the projector"""
+    t = {} if trace is None else trace
+    x = t['qwen_in'] = qwen_input(sam_out, V)
+    for i in range(qwen_n_layers(V)):
+        x = t[f'qwen_layer_{i:02d}_out'] = qwen_layer(x, V, i)
+    t['qwen_norm_out'] = qwen_final_norm(x, V)
+    t['proj_in'] = t['qwen_norm_out'][x.shape[0] // 2:]
     t['proj_out'] = projector(t['proj_in'], V)
     return t['proj_out']
 

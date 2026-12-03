@@ -66,6 +66,11 @@ CHAIN_TOL = 3e-5
 # single view, under 1e-3 on the tiled cases). Positions under this margin are listed, not failed.
 # An expert pick that goes the other way (TIE below) moves logits by up to 1, as it does between HF's own
 # incremental and teacher-forced passes; the end-to-end argmax is then judged on the chain with HF's picks.
+# DeepSeek-OCR-2 keeps TOL. Its second tower (Qwen2: grouped attention under a mask, RoPE with base 1e6, SwiGLU) is at
+# 2e-8 .. 7e-7 per stage on the four pages, with one exception: the attention of its first layer before the output
+# projection, 5.9e-6 on a tile and 1.0e-5 on the 1024 view. That is the float32 RoPE angle of HF again (512 positions,
+# sharp scores in that layer): with the angles rounded as HF rounds them the stage is at the level of the others, and
+# it is not counted then. The mildest broken convention of the tower (--sensitivity) is far above TOL.
 SMALL_MARGIN = 0.05
 # The decoder routes every position to its 6 best experts of 64. Where the 6th and 7th router probability differ
 # by less than this, fp32 rounding picks, and a layer output that differs from HF only by such picks is not an error.
@@ -73,7 +78,8 @@ TIE = 1e-6
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (mmproj, language model) under --model-dir by the model a dump was made with (manifest); else the files of ref_model
-FILES = {'baidu/Unlimited-OCR': ('baidu/mmproj-unlimited-ocr-bf16.gguf', 'baidu/unlimited-ocr-bf16.gguf')}
+FILES = {'baidu/Unlimited-OCR': ('baidu/mmproj-unlimited-ocr-bf16.gguf', 'baidu/unlimited-ocr-bf16.gguf'),
+         'deepseek-ai/DeepSeek-OCR-2': ('deepseek-ai/mmproj-deepseek-ocr-2-bf16.gguf', 'deepseek-ai/deepseek-ocr-2-bf16.gguf')}
 
 
 class Dumps:
@@ -182,6 +188,10 @@ def vision_stages(hf, V, pre=''):
     S['sam_neck_out'] = lambda: each(lambda x: R.sam_neck(x, V), X(f'sam_block_{n_sam - 1:02d}_out'))
     S['sam_net2_out'] = lambda: each(lambda x: R.sam_net2(x, V), X('sam_neck_out'))
     S['sam_net3_out'] = lambda: each(lambda x: R.sam_net3(x, V), X('sam_net2_out'))
+    if R.is_v2(V):
+        S.update(qwen_stages(hf, V, pre))
+        S['proj_out'] = lambda: R.projector(X('proj_in'), V)
+        return {pre + k: v for k, v in S.items()}
     S['clip_embeddings'] = lambda: each(lambda x: R.clip_embeddings(x, V), X('sam_net3_out'))
     S['clip_pre_ln'] = lambda: R.clip_pre_ln(X('clip_embeddings'), V)
     n_clip = R.clip_n_layers(V)
@@ -191,6 +201,42 @@ def vision_stages(hf, V, pre=''):
     S['proj_in'] = lambda: each(R.proj_input, X(f'clip_layer_{n_clip - 1:02d}_out'), X('sam_net3_out'))
     S['proj_out'] = lambda: R.projector(X('proj_in'), V)
     return {pre + k: v for k, v in S.items()}
+
+
+def qwen_stages(hf, V, pre=''):
+    """the Qwen2 tower of DeepSeek-OCR-2, which stands where CLIP does: names without pre, as in vision_stages.
+    The inside of a layer is there for the layers the dump has it of, each op from the HF input of that op."""
+    S, each = {}, R.over_tiles
+    X = lambda name: hf.raw(pre + name)
+    heads, kv_heads = R.qwen_heads(V)
+    S['qwen_in'] = lambda: each(lambda x: R.qwen_input(x, V), X('sam_net3_out'))
+    # what HF adds to the scores: 0 where the row sees the key, the lowest float32 elsewhere
+    S['qwen_mask'] = lambda: np.broadcast_to(np.where(R.qwen_attn_mask(hf.shape(pre + 'qwen_mask')[-1]), 0.0, float(np.finfo(np.float32).min)),
+                                             hf.shape(pre + 'qwen_mask'))
+    n_layers = R.qwen_n_layers(V)
+    for i in range(n_layers):
+        p = f'qwen_layer_{i:02d}_'
+        src = 'qwen_in' if i == 0 else f'qwen_layer_{i - 1:02d}_out'
+        S[p + 'out'] = lambda i=i, src=src: each(lambda x: R.qwen_layer(x, V, i), X(src))
+        if not hf.has(pre + p + 'norm1_out'):
+            continue
+        S[p + 'norm1_out'] = lambda i=i, src=src: R.qwen_norm1(X(src), V, i)
+        S[p + 'q_out'] = lambda i=i, p=p: R.qwen_q(X(p + 'norm1_out'), V, i)
+        S[p + 'k_out'] = lambda i=i, p=p: R.qwen_k(X(p + 'norm1_out'), V, i)
+        S[p + 'v_out'] = lambda i=i, p=p: R.qwen_v(X(p + 'norm1_out'), V, i)
+        S[p + 'sdpa_out'] = lambda p=p: each(
+            lambda q, k, v: R.qwen_attn_core(R.qwen_rope(q, heads), R.qwen_rope(k, kv_heads), v, heads, kv_heads),
+            X(p + 'q_out'), X(p + 'k_out'), X(p + 'v_out'))
+        S[p + 'attn_out'] = lambda i=i, p=p: R.qwen_attn_out(X(p + 'sdpa_out'), V, i)
+        S[p + 'resid1'] = lambda p=p, src=src: X(src) + X(p + 'attn_out')
+        S[p + 'norm2_out'] = lambda i=i, p=p: R.qwen_norm2(X(p + 'resid1'), V, i)
+        S[p + 'gate_out'] = lambda i=i, p=p: R.qwen_gate(X(p + 'norm2_out'), V, i)
+        S[p + 'up_out'] = lambda i=i, p=p: R.qwen_up(X(p + 'norm2_out'), V, i)
+        S[p + 'act_out'] = lambda p=p: R.silu(X(p + 'gate_out')) * X(p + 'up_out')
+        S[p + 'mlp_out'] = lambda i=i, p=p: R.qwen_down(X(p + 'act_out'), V, i)
+    S['qwen_norm_out'] = lambda: R.qwen_final_norm(X(f'qwen_layer_{n_layers - 1:02d}_out'), V)
+    S['proj_in'] = lambda: X('qwen_norm_out')[:, X('qwen_norm_out').shape[1] // 2:]
+    return S
 
 
 def lm_stages(hf, L, n_ref=None):
@@ -211,7 +257,8 @@ def build_stages(hf, V, L, n_ref=None):
     """single view: name of an HF dump -> function computing it with the reference from the HF dump of its input"""
     S = vision_stages(hf, V)
     S['image_embeds'] = lambda: R.image_sequence(hf('proj_out'), V)
-    S['image_newline'] = lambda: V('v.image_newline')
+    if hf.has('image_newline'):
+        S['image_newline'] = lambda: V('v.image_newline')
     S['view_seperator'] = lambda: V('v.view_seperator')
     S.update(lm_stages(hf, L, n_ref))
     return S
@@ -221,17 +268,20 @@ def tile_stages(hf, V, L, cols, rows, n_ref=None):
     """tiled page: the resized tables, the tile pass, the global pass, the two sequences, the language model"""
     S = {}
     grid = hf.shape('tile_sam_patch_embed')[1]
-    n_clip = hf.shape('tile_clip_embeddings')[1]
+    n_clip = None if R.is_v2(V) else hf.shape('tile_clip_embeddings')[1]
     for name, fn in table_stages(hf, V, grid, n_clip).items():
         S[name] = fn
     S.update(vision_stages(hf, V, 'tile_'))
     if hf.shape('tile_proj_out')[0] > hf.shape('tile_proj_in')[0]:
         # the dump has the stages of its first tiles only: of the others the SAM output and the projector output
-        S[hf.all_tiles] = lambda: R.over_tiles(lambda x: R.clip_features(x, V), hf.raw('tile_sam_net3_out'))
+        second = R.qwen_features if R.is_v2(V) else R.clip_features
+        S[hf.all_tiles] = lambda: R.over_tiles(lambda x: second(x, V), hf.raw('tile_sam_net3_out'))
     S.update(vision_stages(hf, V))
-    S[hf.local] = lambda: R.local_sequence(hf.raw('tile_proj_out'), cols, rows, V)
+    if hf.has(hf.local):
+        S[hf.local] = lambda: R.local_sequence(hf.raw('tile_proj_out'), cols, rows, V)
     S['image_embeds'] = lambda: R.page_sequence(hf.raw('tile_proj_out'), hf('proj_out'), cols, rows, V)
-    S['image_newline'] = lambda: V('v.image_newline')
+    if hf.has('image_newline'):
+        S['image_newline'] = lambda: V('v.image_newline')
     S['view_seperator'] = lambda: V('v.view_seperator')
     S.update(lm_stages(hf, L, n_ref))
     return S
@@ -247,7 +297,8 @@ def table_stages(hf, V, grid, n_clip):
             if hf.has(name):
                 S[name] = lambda i=i, a=a, name=name: rel_pos_lookup(
                     R.sam_rel_pos_table(V(f'v.sam.blk.{i}.attn.pos_{a}.weight'), hf.shape(name)[0]))
-    S[hf.clip_pos] = lambda: R.clip_pos_table(V, n_clip)
+    if n_clip is not None:
+        S[hf.clip_pos] = lambda: R.clip_pos_table(V, n_clip)
     return S
 
 
@@ -381,11 +432,12 @@ def resize_vs_torch(V, grid, n_clip):
     pos = V('v.sam.pos_embd.weight')
     cmp(f'SAM position table {pos.shape[1]}x{pos.shape[2]} -> {grid}x{grid} (bicubic, antialias)', R.sam_pos_table(V, grid),
         lambda t: F.interpolate(t.permute(0, 3, 1, 2), size=(grid, grid), **kw).permute(0, 2, 3, 1)[0], pos)
-    cp = V('v.position_embd.weight')
-    src, g = math.isqrt(cp.shape[0] - 1), math.isqrt(n_clip)
-    cmp(f'CLIP position table {src}x{src} -> {g}x{g} (bicubic, antialias)', R.clip_pos_table(V, n_clip)[1:],
-        lambda t: F.interpolate(t.view(1, src, src, -1).permute(0, 3, 1, 2), size=(g, g), **kw).permute(0, 2, 3, 1).reshape(g * g, -1),
-        cp[1:])
+    if n_clip is not None:
+        cp = V('v.position_embd.weight')
+        src, g = math.isqrt(cp.shape[0] - 1), math.isqrt(n_clip)
+        cmp(f'CLIP position table {src}x{src} -> {g}x{g} (bicubic, antialias)', R.clip_pos_table(V, n_clip)[1:],
+            lambda t: F.interpolate(t.view(1, src, src, -1).permute(0, 3, 1, 2), size=(g, g), **kw).permute(0, 2, 3, 1).reshape(g * g, -1),
+            cp[1:])
     n = 2 * grid - 1
     for i in R.SAM_GLOBAL:
         for a in 'hw':
@@ -466,7 +518,8 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
     n_tiles = cols * rows if tiled else 0
     n_detail, grid = hf.shape('tile_sam_patch_embed')[:2] if tiled else (0, 0)
     assert not tiled or (n_detail <= n_tiles == hf.shape('tile_proj_out')[0]), (n_detail, cols, rows)
-    assert int(mask.sum()) == R.n_image_tokens(cols, rows), (cols, rows, int(mask.sum()))
+    v2 = R.is_v2(V)
+    assert int(mask.sum()) == R.n_image_tokens(cols, rows, tile_grid=12 if v2 else 10, v2=v2), (cols, rows, int(mask.sum()))
     assert (ids[mask] == R.IMAGE_TOKEN_ID).all() and not (ids[~mask] == R.IMAGE_TOKEN_ID).any()
     failed_notes, per_tile = [], {}
     by_tile = lambda ref, want: np.array([err(a, b)[0] for a, b in zip(ref, want)])
@@ -477,8 +530,8 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
         ref, want = fn(), hf.raw(dump)
         remark = ''
         if name == hf.all_tiles:
-            per_tile['CLIP and the projector from the HF SAM output'] = by_tile(ref, want)
-            remark = f'   CLIP and the projector of the {n_tiles} tiles, chained from the HF tile_sam_net3_out'
+            per_tile['the second tower and the projector from the HF SAM output'] = by_tile(ref, want)
+            remark = f'   the second tower and the projector of the {n_tiles} tiles, chained from the HF tile_sam_net3_out'
         elif name.startswith('tile_') and min(len(ref), len(want)) == n_detail < n_tiles == max(len(ref), len(want)):
             # the HF input of the stage, or its output, exists for the first tiles only
             if len(want) == n_tiles:
@@ -497,7 +550,7 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
     loose = sorted(f[:-4] for f in os.listdir(hf.d) if f.endswith('.npy') and f[:-4] not in known)
     notes.append('dumps that no stage reads or checks: ' + (' '.join(loose) or 'none'))
     if tiled:
-        notes += resize_vs_torch(V, grid, hf.shape('tile_clip_embeddings')[1])
+        notes += resize_vs_torch(V, grid, None if v2 else hf.shape('tile_clip_embeddings')[1])
     if V.kv('clip.vision.preproc_max_tiles') is not None:
         h_px, w_px = hf.shape('image_decoded_u8')[:2]
         own = R.page_grid(w_px, h_px, V)
@@ -520,6 +573,15 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
                  + ' '.join(f'{route[i][1].min():.1e}' for i in moe))
     # the experts HF picked (torch.topk on fp32 scores); another pick at a near tie moves that position by far more than rounding
     other, excused, hf_picks = [], set(), {}
+    if v2:
+        # the attention of the Qwen2 tower before its output projection, where the dump has it: the one stage that shows
+        # how HF takes the RoPE angle
+        with patched(rope=rope_fp32_angle):
+            as_hf = {n: err(S[n](), hf.raw(n))[0] for n in S if 'qwen_layer_' in n and n.endswith('_sdpa_out')}
+        notes.append('Qwen2 tower RoPE: HF takes the angle pos * inv_freq in float32, the reference in float64. Attention before '
+                     'the output projection, per stage as shipped -> with the angles as HF rounds them: '
+                     + '; '.join(f'{n} {table[index[n]][2]:.1e} -> {e:.1e}' for n, e in as_hf.items()))
+        excused |= {n for n, e in as_hf.items() if table[index[n]][2] > tol >= e}
     for i in moe:
         name = f'lm_layer_{i:02d}_gate_topk'
         if not hf.has(name):
@@ -557,7 +619,9 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
         x0 = tr['lm_inputs_embeds']
         tr['lm_inputs_embeds'] = x0[:n_prompt]
         if tiled:
-            tr[hf.local] = tr.pop('local_embeds')
+            local = tr.pop('local_embeds')
+            if hf.has(hf.local):
+                tr[hf.local] = local
         tr['sam_block_00_in'] = R.sam_add_pos(tr['sam_patch_embed'], V)
         if tiled:
             tr['tile_sam_block_00_in'] = R.over_tiles(lambda x: R.sam_add_pos(x, V), tr['tile_sam_patch_embed'])
@@ -637,7 +701,7 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
     lines += ['',
               f'per-stage tolerance (rel L2) {tol:.1e}; worst stage {worst[0]} at {worst[2]:.3e}; '
               f'over tolerance: {", ".join(bad) or "none"}'
-              + (f'; not counted, over it by an expert tie only (see below): {", ".join(sorted(excused))}' if excused else '')]
+              + (f'; not counted, over it by an expert tie or by the fp32 RoPE angle of HF only (see below): {", ".join(sorted(excused))}' if excused else '')]
     if per_tile:
         lines.append(f'chained tolerance {CHAIN_TOL:.0e} for a tower of one tile; worst of the {n_tiles} tiles: '
                      + '; '.join(f'{k} {v.max():.3e} (tile {int(v.argmax())})' for k, v in per_tile.items()))
@@ -737,6 +801,65 @@ def sensitivity(hf, V, L, tol, out_dir):
         print(lines[-1], flush=True)
     lines += ['', f'tolerance {tol:.1e}; broken conventions that stay within it on every listed stage: {", ".join(missed) or "none"}']
     report(lines, out_dir, 'sensitivity.txt')
+    return not missed
+
+
+def sensitivity_qwen(case, hf, V, tol, out_dir):
+    """the conventions of the Qwen2 tower of DeepSeek-OCR-2, one broken at a time -> per-stage error of the stages it touches"""
+    S = qwen_stages(hf, V)
+    o = {k: getattr(R, k) for k in ('rope', 'qwen_attn_mask', 'qwen_attn_core', 'qwen_input', 'split_heads')}
+    n = hf.shape('qwen_in')[1] // 2
+
+    def rope_interleaved(x, pos, base=R.ROPE_BASE):
+        hd = x.shape[-1]
+        y = o['rope'](np.concatenate([x[..., 0::2], x[..., 1::2]], axis=-1), pos, base)
+        out = np.empty_like(x)
+        out[..., 0::2], out[..., 1::2] = y[..., :hd // 2], y[..., hd // 2:]
+        return out
+
+    def core_tiled_groups(q, k, v, heads, kv_heads):
+        """query head h reads key head h mod kv_heads (the reference: h // (heads / kv_heads))"""
+        q, k, v = R.split_heads(q, heads), R.split_heads(k, kv_heads), R.split_heads(v, kv_heads)
+        rep = heads // kv_heads
+        return R.lm_attn_core(q, np.tile(k, (rep, 1, 1)), np.tile(v, (rep, 1, 1)), R.qwen_attn_mask(q.shape[1]))
+
+    def input_queries_first(sam_out, V_):
+        x = o['qwen_input'](sam_out, V_)
+        return np.concatenate([x[x.shape[0] // 2:], x[:x.shape[0] // 2]])
+
+    causal = lambda n_seq: np.tril(np.ones((n_seq, n_seq), dtype=bool))
+    full = lambda n_seq: np.ones((n_seq, n_seq), dtype=bool)
+    queries_blind = lambda n_seq: o['qwen_attn_mask'](n_seq) & ~((np.arange(n_seq)[:, None] >= n_seq // 2) & (np.arange(n_seq)[None, :] >= n_seq // 2)
+                                                              & (np.arange(n_seq)[:, None] != np.arange(n_seq)[None, :]))
+    l0, l23, a0 = 'qwen_layer_00_out', f'qwen_layer_{R.qwen_n_layers(V) - 1:02d}_out', 'qwen_layer_00_sdpa_out'
+    cases = [
+        ('RMSNorm eps 1e-5', dict(QWEN_EPS=1e-5), ['qwen_layer_00_norm1_out', l0, l23, 'qwen_norm_out']),
+        ('RoPE base 10000', dict(QWEN_ROPE_BASE=10000.0), [a0, l0, l23]),
+        ('RoPE on interleaved pairs (2j, 2j+1)', dict(rope=rope_interleaved), [a0, l0, l23]),
+        ('mask: causal over the whole sequence', dict(qwen_attn_mask=causal), [a0, l0, l23]),
+        ('mask: none', dict(qwen_attn_mask=full), [a0, l0, l23]),
+        ('mask: a query sees the image and itself only', dict(qwen_attn_mask=queries_blind), [a0, l0, l23]),
+        ('query head h reads key head h mod 2', dict(qwen_attn_core=core_tiled_groups), [a0, l0, l23]),
+        ('queries before the image tokens', dict(qwen_input=input_queries_first), ['qwen_in']),
+        ('queries of the other view size', dict(QWEN_QUERIES={n: {144: 1024, 256: 768}[n]} if n in (144, 256) else {}), ['qwen_in']),
+        ('FFN gate and up swapped', dict(qwen_gate=R.qwen_up, qwen_up=R.qwen_gate), [l0, l23]),
+        ('FFN: GELU for SiLU', dict(silu=R.gelu_erf), ['qwen_layer_00_act_out', l0, l23]),
+    ]
+    lines = [f'per-stage rel L2 with one convention of the Qwen2 tower broken, on the global view of {case} (reference as shipped: check-{case}.txt)', '']
+    missed = []
+    for label, patch, names in cases:
+        try:
+            with patched(**patch):
+                errs = [err(S[m](), hf.raw(m))[0] for m in names]
+        except Exception as e:      # a broken convention may not even fit the shapes
+            errs = [float('inf')] * len(names)
+            label += f' ({type(e).__name__})'
+        if max(errs) <= tol:
+            missed.append(label)
+        lines.append(f'{label:54s} ' + '  '.join(f'{m} {e:.2e}' for m, e in zip(names, errs)))
+        print(lines[-1], flush=True)
+    lines += ['', f'tolerance {tol:.1e}; broken conventions that stay within it on every listed stage: {", ".join(missed) or "none"}']
+    report(lines, out_dir, f'sensitivity-{case}.txt')
     return not missed
 
 
@@ -960,6 +1083,10 @@ def main():
     if R.lm_window(L):
         if args.sensitivity:
             return 0 if sensitivity_window(args.case, hf, V, L, args.tol, out_dir) else 1
+        return 0 if check_tiles(args.case, hf, V, L, args.tol, not args.no_e2e, out_dir) else 1
+    if R.is_v2(V):
+        if args.sensitivity:
+            return 0 if sensitivity_qwen(args.case, hf, V, args.tol, out_dir) else 1
         return 0 if check_tiles(args.case, hf, V, L, args.tol, not args.no_e2e, out_dir) else 1
     if hf.has(hf.pixels('tile_')):
         if args.sensitivity:

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """fp32 goldens from the original HF implementation of DeepSeek-OCR (v1) or, with --model unlimited-ocr, of Baidu's
-Unlimited-OCR (the same towers and decoder, other weights, up to 32 tiles, a sliding-window attention in the decoder).
+Unlimited-OCR (the same towers and decoder, other weights, up to 32 tiles, a sliding-window attention in the decoder),
+or, with --model deepseek-ocr-2, of DeepSeek-OCR-2 (the same SAM and decoder, a Qwen2 decoder in place of the CLIP
+tower, 768 tiles, no line ends in the image sequence).
 
 The shipped code runs unchanged. Tensors are taken with forward hooks on the real modules and with
 recording wrappers around module-level helpers of deepencoder.py (window_unpartition,
@@ -24,6 +26,10 @@ score nearly tie, rounding decides, and the states behind that choice move by fa
 pass 2 and pass 3 already disagree there. Tiled dumps carry the scores and the choice (lm_layer_*_gate_*)
 and the manifest lists the close calls (notes.moe_routing); compare decoder states with that in hand.
 
+DeepSeek-OCR-2: the second tower takes the SAM tokens of a view followed by as many learned queries and returns the
+queries' rows. Its stages are qwen_in (that sequence), qwen_layer_*_out, qwen_norm_out and qwen_mask, the attention
+mask the model built; --detail-layers picks the layers whose internals are dumped as well.
+
 Unlimited-OCR: generate() keeps the prompt and a ring of the last 128 generated positions in the KV cache
 (hf_window_attention.py states the rule and follows the cache through the fp32 generation). Pass 3 applies that
 rule as an attention mask, so its states are the ones generation had; three more full passes (window 127, window
@@ -35,6 +41,8 @@ Manifest sections: attention, guard.
     dump_hf_goldens.py --image test-multi-grid.jpg --out v1-grid     # 2x3 tiles, about 80 s and 1.9 GB
     dump_hf_goldens.py --model unlimited-ocr --out unl-test1
     dump_hf_goldens.py --model unlimited-ocr --image paper-tables.png --stage-tiles 2 --detail-tiles -1 --out unl-tables
+    dump_hf_goldens.py --model deepseek-ocr-2 --out v2-test1-view
+    dump_hf_goldens.py --model deepseek-ocr-2 --image test-1-positive.png --out v2-positive-tiles
     dump_hf_goldens.py --diff dirA dirB            # compare two dumps by sha256
     dump_hf_goldens.py --check dir                 # a dump against its manifest and against itself
 
@@ -70,6 +78,8 @@ MODELS = {
                      "infer": {}, "guard": "none", "max_new_tokens": 2048},
     "unlimited-ocr": {"repo": "baidu/Unlimited-OCR", "code": "modeling_unlimitedocr.py", "prompt": "<image>document parsing.",
                       "infer": {"no_repeat_ngram_size": 35, "ngram_window": 128}, "guard": "release", "max_new_tokens": 0},
+    "deepseek-ocr-2": {"repo": "deepseek-ai/DeepSeek-OCR-2", "code": "modeling_deepseekocr2.py", "encoder": "deepencoderv2.py",
+                       "prompt": "<image>\nFree OCR. ", "infer": {}, "guard": "none", "max_new_tokens": 2048, "image_size": 768},
 }
 
 
@@ -153,9 +163,11 @@ class GuardSpy:
 ALL_TILES = ("sam_net3_out", "proj_out")  # --stage-tiles keeps these whole: the weave is built from them
 
 
-def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0):
+def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0, detail_layers=()):
     core = model.model
-    sam, clip, proj = core.sam_model, core.vision_model, core.projector
+    qwen = getattr(core, "qwen2_model", None)   # DeepSeek-OCR-2: the second tower
+    tower = "qwen" if qwen is not None else "clip"
+    sam, clip, proj = core.sam_model, qwen if qwen is not None else core.vision_model, core.projector
     enc_mod = sys.modules[type(sam).__module__]
     st = {"blk": None, "gate": None, "pfx": "", "n": 1, "calls": [], "interp": []}
     undo = []
@@ -188,7 +200,7 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0):
             st["grid"] = int(kwargs["images_spatial_crop"][0].prod())
 
     def core_post(_m, _args, _kwargs, _out):
-        seq = ["sam", "clip", "proj"]
+        seq = ["sam", tower, "proj"]
         assert st["calls"] in ([], seq, ["tile_" + x for x in seq] + seq), f"vision calls: {st['calls']}"
 
     # Unlimited-OCR hands a single view on as the slice image_ori[0:1]: the same memory, another tensor object
@@ -197,26 +209,29 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0):
 
     def enter(what):
         def h(_m, inp):
-            if what != "proj":
+            if what in ("sam", "clip"):
                 assert same(inp[0], st["tiles"]) or same(inp[0], st["ori"]), f"{what}: neither the tile batch nor the global view"
                 st["pfx"] = "tile_" if same(inp[0], st["tiles"]) else ""
                 st["n"], st["g"] = inp[0].shape[0], inp[0].shape[-1] // 64
                 assert st["n"] == (st["grid"] if st["pfx"] else 1), f"{st['pfx']}{what}: batch {st['n']}"
                 assert what == "sam" or inp[1] is st["sam_out"], "clip: patch_embeds are not this view's SAM output"
+            elif what == "qwen":   # takes the SAM output alone: the view is the one of the SAM call before it
+                assert inp[0] is st["sam_out"], "qwen: not handed this view's SAM output"
             st["calls"].append(st["pfx"] + what)
         return h
 
     def leave(what):
         def h(_m, _inp, out):
             n, g = st["n"], st["g"]
-            want = {"sam": (n, 1024, g, g), "clip": (n, 1 + g * g, 1024), "proj": (n, g * g, 1280)}[what]
+            c = proj.layers.in_features if qwen is not None else 1024
+            want = {"sam": (n, c, g, g), "clip": (n, 1 + g * g, 1024), "qwen": (n, g * g, c), "proj": (n, g * g, 1280)}[what]
             assert tuple(out.shape) == want, f"{st['pfx']}{what}: {tuple(out.shape)}, expected {want}"
             st["sam_out"] = out if what == "sam" else None
         return h
 
     core.register_forward_pre_hook(core_pre, with_kwargs=True)
     core.register_forward_hook(core_post, with_kwargs=True)
-    for what, mod in (("sam", sam), ("clip", clip), ("proj", proj)):
+    for what, mod in (("sam", sam), (tower, clip), ("proj", proj)):
         mod.register_forward_pre_hook(enter(what))
         mod.register_forward_hook(leave(what))
 
@@ -287,7 +302,8 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0):
     wrap("add_decomposed_rel_pos", rel)
     table("get_abs_pos_sam", lambda: "sam_pos_embed")
     table("get_rel_pos", lambda: f"sam_block_{st['blk']:02d}_rel_pos_{next(st['axis'])}", lambda: st["blk"] in detail_blocks)
-    table("get_abs_pos", lambda: "clip_pos_embed")
+    if qwen is None:
+        table("get_abs_pos", lambda: "clip_pos_embed")
 
     def interpolate(real):
         def f(x, **k):
@@ -300,10 +316,44 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0):
     enc_mod.F = Spy(real_f, interpolate=interpolate)
     undo.append(lambda: setattr(enc_mod, "F", real_f))
 
-    clip.embeddings.register_forward_hook(fwd("clip_embeddings"))
-    clip.pre_layrnorm.register_forward_hook(fwd("clip_pre_ln"))
-    for i, layer in enumerate(clip.transformer.layers):
-        layer.register_forward_hook(fwd(f"clip_layer_{i:02d}_out"))
+    if qwen is None:
+        clip.embeddings.register_forward_hook(fwd("clip_embeddings"))
+        clip.pre_layrnorm.register_forward_hook(fwd("clip_pre_ln"))
+        for i, layer in enumerate(clip.transformer.layers):
+            layer.register_forward_hook(fwd(f"clip_layer_{i:02d}_out"))
+    else:
+        inner = qwen.model.model   # the Qwen2Model: SAM tokens then queries in, every row out
+
+        def qwen_pre(_m, _args, kwargs):
+            put("qwen_in", kwargs["inputs_embeds"])
+
+        def mask_spy(orig):
+            def f(*a, **k):
+                out = orig(*a, **k)
+                put("qwen_mask", out)
+                return out
+            return f
+
+        inner.register_forward_pre_hook(qwen_pre, with_kwargs=True)
+        inner._create_custom_4d_mask = mask_spy(inner._create_custom_4d_mask)
+        undo.append(lambda: inner.__dict__.pop("_create_custom_4d_mask", None))
+        for i, layer in enumerate(inner.layers):
+            layer.register_forward_hook(fwd(f"qwen_layer_{i:02d}_out"))
+            if i in detail_layers:
+                p, att = f"qwen_layer_{i:02d}_", layer.self_attn
+                layer.input_layernorm.register_forward_hook(fwd(p + "norm1_out", True))
+                att.q_proj.register_forward_hook(fwd(p + "q_out", True))
+                att.k_proj.register_forward_hook(fwd(p + "k_out", True))
+                att.v_proj.register_forward_hook(fwd(p + "v_out", True))
+                att.o_proj.register_forward_pre_hook(pre(p + "sdpa_out", True))
+                att.o_proj.register_forward_hook(fwd(p + "attn_out", True))
+                layer.post_attention_layernorm.register_forward_pre_hook(pre(p + "resid1", True))
+                layer.post_attention_layernorm.register_forward_hook(fwd(p + "norm2_out", True))
+                layer.mlp.gate_proj.register_forward_hook(fwd(p + "gate_out", True))
+                layer.mlp.up_proj.register_forward_hook(fwd(p + "up_out", True))
+                layer.mlp.down_proj.register_forward_pre_hook(pre(p + "act_out", True))
+                layer.mlp.register_forward_hook(fwd(p + "mlp_out", True))
+        inner.norm.register_forward_hook(fwd("qwen_norm_out"))
     proj.register_forward_pre_hook(pre("proj_in"))
     proj.register_forward_hook(fwd("proj_out"))
 
@@ -362,9 +412,32 @@ def load(model_dir, dtype):
 def arch_facts(model):
     """Constants read from the live modules, so an own implementation need not trust a reading of the code."""
     core = model.model
-    sam, clip = core.sam_model, core.vision_model
+    sam, clip = core.sam_model, getattr(core, "vision_model", None)
     att = core.layers[0].self_attn
     inv = att.rotary_emb.inv_freq.double().cpu()
+    if clip is None:
+        q = core.qwen2_model
+        inner, cfg = q.model.model, q.model.model.config
+        l0 = inner.layers[0]
+        rot = getattr(inner, "rotary_emb", None) or l0.self_attn.rotary_emb
+        qinv = rot.inv_freq.double().cpu()
+        tower = {"qwen": {
+            "layers": len(inner.layers), "hidden": cfg.hidden_size, "heads": cfg.num_attention_heads, "kv_heads": cfg.num_key_value_heads,
+            "ffn": cfg.intermediate_size, "act": cfg.hidden_act, "rms_norm_eps": inner.norm.variance_epsilon,
+            "attn_class": type(l0.self_attn).__name__, "rotary_class": type(rot).__name__, "rope_dim": int(qinv.numel() * 2),
+            "rope_base_from_inv_freq": float(qinv[1] ** (-qinv.numel())),
+            "bias": {n: getattr(l0.self_attn, n).bias is not None for n in ("q_proj", "k_proj", "v_proj", "o_proj")},
+            "mlp_bias": {n: getattr(l0.mlp, n).bias is not None for n in ("gate_proj", "up_proj", "down_proj")},
+            "queries": {"query_768": list(q.query_768.weight.shape), "query_1024": list(q.query_1024.weight.shape)},
+            "sequence": "the SAM tokens of a view row-major (token type 0), then as many queries (type 1); positions 0..2n-1",
+            "mask": "a type-0 row sees every type-0 key; a type-1 row sees every type-0 key and the type-1 keys up to itself",
+            "output": "the rows of the queries after the final norm",
+        }}
+    else:
+        tower = {"clip": {"pre_ln_eps": clip.pre_layrnorm.eps, "layer_norm_eps": clip.transformer.layers[0].layer_norm1.eps,
+                          "position_embedding": list(clip.embeddings.position_embedding.weight.shape),
+                          "heads": clip.transformer.layers[0].self_attn.num_heads, "layers": len(clip.transformer.layers),
+                          "ffn": clip.transformer.layers[0].mlp.fc1.out_features, "act": "quick_gelu: x * sigmoid(1.702 * x)"}}
     return {
         "sam_pos_embed": list(sam.pos_embed.shape),
         "sam_patch_embed": {"kernel": list(sam.patch_embed.proj.kernel_size), "bias": sam.patch_embed.proj.bias is not None},
@@ -376,10 +449,7 @@ def arch_facts(model):
                      for m in sam.neck],
         "sam_net_2": f"k={sam.net_2.kernel_size[0]},stride={sam.net_2.stride[0]},pad={sam.net_2.padding[0]},bias={sam.net_2.bias is not None}",
         "sam_net_3": f"k={sam.net_3.kernel_size[0]},stride={sam.net_3.stride[0]},pad={sam.net_3.padding[0]},bias={sam.net_3.bias is not None}",
-        "clip": {"pre_ln_eps": clip.pre_layrnorm.eps, "layer_norm_eps": clip.transformer.layers[0].layer_norm1.eps,
-                 "position_embedding": list(clip.embeddings.position_embedding.weight.shape),
-                 "heads": clip.transformer.layers[0].self_attn.num_heads, "layers": len(clip.transformer.layers),
-                 "ffn": clip.transformer.layers[0].mlp.fc1.out_features, "act": "quick_gelu: x * sigmoid(1.702 * x)"},
+        **tower,
         "projector": {"in": core.projector.layers.in_features, "out": core.projector.layers.out_features,
                       "bias": core.projector.layers.bias is not None},
         "lm": {"attn_class": type(att).__name__, "rotary_class": type(att.rotary_emb).__name__, "rope_dim": int(inv.numel() * 2),
@@ -417,7 +487,18 @@ AXES = [
     ("clip_embeddings", "[B,1+N,1024], CLS first then patches row-major; after class + position embedding, before pre-LN"),
     ("clip_pre_ln", "[B,1+N,1024], after pre_layrnorm; input of layer 0"),
     ("clip_layer", "[B,1+N,1024], CLS first; layer 23 is the CLIP output (no post-LN)"),
-    ("proj_in", "[B,N,2048] = cat(CLIP patch tokens without CLS, SAM net_3 flattened row-major) on the last axis"),
+    ("proj_in", "[B,N,2048] = cat(CLIP patch tokens without CLS, SAM net_3 flattened row-major) on the last axis; "
+                "DeepSeek-OCR-2: [B,N,896], the rows of the queries after the final norm"),
+    ("qwen_in", "[B,2N,896]: SAM net_3 flattened row-major, then the N queries of the view size"),
+    ("qwen_mask", "[B,1,2N,2N] float32, added to the scores: 0 where the row sees the key, the lowest float32 elsewhere"),
+    ("qwen_layer", "[B,2N,896]: layer output, rows as qwen_in"),
+    ("qwen_norm_out", "[B,2N,896]: after the final RMSNorm; the last N rows are the tower's output"),
+    ("_q_out", "[B,2N,896] = 14 heads x 64, with bias, before the rotation"),
+    ("_k_out", "[B,2N,128] = 2 heads x 64, with bias, before the rotation; query head h uses key head h // 7"),
+    ("_v_out", "[B,2N,128] = 2 heads x 64, with bias"),
+    ("_gate_out", "[B,2N,4864]: gate_proj output, before SiLU"),
+    ("_up_out", "[B,2N,4864]"),
+    ("_act_out", "[B,2N,4864] = silu(gate) * up; input of down_proj"),
     ("proj_out", "[B,N,1280]"),
     ("image_embeds", "[n_img_tokens,1280] in prompt order: rows of 16 tokens + image_newline, then view_seperator"),
     ("lm_inputs_embeds", "[B,n_prompt,1280]: decoder input after the image embeddings were scattered in"),
@@ -494,7 +575,8 @@ def dump(args):
     tok, model = load(args.model_dir, torch.bfloat16)
     mm = sys.modules[type(model).__module__]
     rec = Recorder()
-    undo_hooks = install_hooks(model, rec, detail, args.detail_tiles, args.stage_tiles)
+    detail_layers = [int(x) for x in args.detail_layers.split(",") if x != ""]
+    undo_hooks = install_hooks(model, rec, detail, args.detail_tiles, args.stage_tiles, detail_layers)
     notes["release_float_buffers"] = {n: str(b.dtype) for n, b in model.named_buffers() if b.is_floating_point()}
 
     cap, tf_out = {}, []
@@ -583,7 +665,7 @@ def dump(args):
 
     tok, model = load(args.model_dir, torch.float32)
     rec = Recorder()
-    install_hooks(model, rec, detail, args.detail_tiles, args.stage_tiles)
+    install_hooks(model, rec, detail, args.detail_tiles, args.stage_tiles, detail_layers)
     assert all(p.dtype == torch.float32 for p in model.parameters())
     bf16_ok = lambda t: bool(torch.equal(t.to(torch.bfloat16).to(torch.float32), t))
     notes["fp32_params_all_bf16_representable"] = all(bf16_ok(p.data) for p in model.parameters())
@@ -782,15 +864,19 @@ def dump(args):
                 continue
         save(n, gen[n].numpy())
     emb = gen["lm_inputs_embeds"][0]
+    newline = int(hasattr(model.model, "image_newline"))   # DeepSeek-OCR-2 has no line ends
     save("image_embeds", emb[seq_mask_cpu[0]].numpy())
     if tiled:  # forward() scatters local rows, global rows, separator, in that order
         q, g = math.isqrt(gen["tile_proj_out"].shape[1]), math.isqrt(gen["proj_out"].shape[1])
-        n_local = int(seq_mask_cpu.sum()) - g * (g + 1) - 1
-        assert n_local == (cols * q + 1) * rows * q, "image positions do not match the tile grid"
+        n_local = int(seq_mask_cpu.sum()) - g * (g + newline) - 1
+        assert n_local == (cols * q + newline) * rows * q, "image positions do not match the tile grid"
         save("tile_image_embeds", emb[seq_mask_cpu[0]][:n_local].numpy())
         files["image_embeds"]["axes"] = ("[n_img_tokens,1280] in prompt order: tile_image_embeds, then the global view "
-                                         "(rows of 16 tokens + image_newline), then view_seperator")
-    save("image_newline", model.model.image_newline.detach().cpu().numpy())
+                                         "(rows of 16 tokens + image_newline), then view_seperator" if newline else
+                                         "[n_img_tokens,1280] in prompt order: tile_image_embeds (tile after tile, no line "
+                                         "ends), then the global view, then view_seperator")
+    if newline:
+        save("image_newline", model.model.image_newline.detach().cpu().numpy())
     save("view_seperator", model.model.view_seperator.detach().cpu().numpy())
     save("prompt_token_ids", input_ids_cpu[0].numpy())
     save("images_seq_mask", seq_mask_cpu[0].numpy())
@@ -830,7 +916,7 @@ def dump(args):
                 "cer_fp32_vs_release": round(edit_distance(fp32_text, release_text) / max(1, len(release_text)), 4)}
     (out / "compare_release.json").write_text(json.dumps({"text": text_cmp, "drift": drift}, indent=1))
 
-    code = ["config.json", "deepencoder.py", spec["code"], "modeling_deepseekv2.py",
+    code = ["config.json", spec.get("encoder", "deepencoder.py"), spec["code"], "modeling_deepseekv2.py",
             "configuration_deepseek_v2.py", "conversation.py", "tokenizer.json", "tokenizer_config.json"]
     code += sorted(p.name for p in Path(args.model_dir).glob("*.safetensors"))
     rev = None
@@ -862,16 +948,18 @@ def dump(args):
     if guarded:
         manifest["guard"] = guarded
     if tiled:
+        ts = crop32.shape[-1]
         by_call = {}
         for c in rec.calls["gen"]:
             by_call.setdefault(json.dumps({kk: v for kk, v in c.items() if kk != "table"}), []).append(c["table"])
         manifest["tiles"] = {
             "grid": {"columns": cols, "rows": rows}, "count": n_tiles,
             "order": "row-major: tile t is column t % columns, row t // columns",
-            "pixels": "dynamic_preprocess(image) -> (columns, rows); image.resize((640 * columns, 640 * rows)) [PIL default "
-                      "BICUBIC, aspect not kept, no padding] -> 640x640 crops row-major -> ToTensor -> Normalize(0.5, 0.5)",
-            "image_tokens": {"local": n_local, "global": g * (g + 1), "separator": 1,
-                             "local_line": f"{cols * q} tokens + image_newline, {rows * q} lines"},
+            "pixels": f"dynamic_preprocess(image) -> (columns, rows); image.resize(({ts} * columns, {ts} * rows)) [PIL default "
+                      f"BICUBIC, aspect not kept, no padding] -> {ts}x{ts} crops row-major -> ToTensor -> Normalize(0.5, 0.5)",
+            "image_tokens": {"local": n_local, "global": g * (g + newline), "separator": 1,
+                             "local_line": f"{cols * q} tokens + image_newline, {rows * q} lines" if newline else
+                                           f"{q * q} tokens a tile, tile after tile, no line ends"},
             "detail_tiles": "all" if not rec.cut else f"internals of the detail blocks hold the first {args.detail_tiles} "
                             f"of {n_tiles} tiles (entries marked 'tiles'); every other tile_ entry holds all tiles"
                             if not args.stage_tiles else
@@ -914,27 +1002,40 @@ def check(d):
            "same_as targets exist": all(f["same_as"] in files for f in files.values() if "same_as" in f)}
     if "tiles" in man:
         cols, rows = (int(v) for v in load("images_spatial_crop")[0])
-        loc, glo, nl = load("tile_proj_out"), load("proj_out")[0], load("image_newline")
+        loc, glo = load("tile_proj_out"), load("proj_out")[0]
         ids, mask = load("prompt_token_ids"), load("images_seq_mask")
         t, c = loc.shape[0], loc.shape[2]
         q, g = math.isqrt(loc.shape[1]), math.isqrt(glo.shape[0])
-        lines = lambda x: np.concatenate([x, np.broadcast_to(nl, (x.shape[0], 1, c))], 1).reshape(-1, c)
-        local = lines(loc.reshape(rows, cols, q, q, c).transpose(0, 2, 1, 3, 4).reshape(rows * q, cols * q, c))
-        seq = np.concatenate([local, lines(glo.reshape(g, g, c)), load("view_seperator")[None]])
-        net3, emb = load("tile_sam_net3_out"), load("tile_clip_embeddings")
-        net3 = net3[:len(emb)]  # --stage-tiles: the embeddings hold the first tiles only
+        v2 = "image_newline" not in files   # DeepSeek-OCR-2: no line ends, the tiles one after the other
+        if v2:
+            local, glo_seq = loc.reshape(-1, c), glo
+        else:
+            nl = load("image_newline")
+            lines = lambda x: np.concatenate([x, np.broadcast_to(nl, (x.shape[0], 1, c))], 1).reshape(-1, c)
+            local = lines(loc.reshape(rows, cols, q, q, c).transpose(0, 2, 1, 3, 4).reshape(rows * q, cols * q, c))
+            glo_seq = lines(glo.reshape(g, g, c))
+        seq = np.concatenate([local, glo_seq, load("view_seperator")[None]])
         res.update({
             "tile count == columns x rows": t == cols * rows == load("pixels_tiles").shape[0] == man["tiles"]["count"],
-            "woven local sequence rebuilt from tile_proj_out + image_newline": np.array_equal(local, load("tile_image_embeds")),
+            "local sequence rebuilt from tile_proj_out": np.array_equal(local, load("tile_image_embeds")),
             "image sequence rebuilt as local, global, view_seperator": np.array_equal(seq, load("image_embeds")),
             "image positions in the prompt == rebuilt length": len(seq) == int(mask.sum()) == int((ids == 128815).sum()),
             "lm_inputs_embeds holds the sequence at the image positions": np.array_equal(load("lm_inputs_embeds")[0][mask], seq),
             "tile_sam_block_00_in == tile_sam_patch_embed + tile_sam_pos_embed":
                 np.array_equal(load("tile_sam_block_00_in"), load("tile_sam_patch_embed") + load("tile_sam_pos_embed")),
-            "tile_clip_embeddings[:,1:] == tile_sam_net3_out (flattened) + tile_clip_pos_embed[:,1:]":
-                np.array_equal(emb[:, 1:],
-                               net3.reshape(len(emb), net3.shape[1], -1).transpose(0, 2, 1) + load("tile_clip_pos_embed")[:, 1:]),
         })
+        net3 = load("tile_sam_net3_out")
+        if v2:
+            x = load("tile_qwen_in")   # --stage-tiles: holds the first tiles only
+            n = x.shape[1] // 2
+            res["tile_qwen_in[:, :n] == tile_sam_net3_out (flattened), the same queries behind every tile"] = \
+                np.array_equal(x[:, :n], net3[:len(x)].reshape(len(x), net3.shape[1], -1).transpose(0, 2, 1)) and \
+                all(np.array_equal(x[i, n:], x[0, n:]) for i in range(len(x)))
+            res["tile_proj_in == the last n rows of tile_qwen_norm_out"] = np.array_equal(load("tile_proj_in")[:len(x)], load("tile_qwen_norm_out")[:, n:])
+        else:
+            emb = load("tile_clip_embeddings")   # --stage-tiles: holds the first tiles only
+            res["tile_clip_embeddings[:,1:] == tile_sam_net3_out (flattened) + tile_clip_pos_embed[:,1:]"] = \
+                np.array_equal(emb[:, 1:], net3[:len(emb)].reshape(len(emb), net3.shape[1], -1).transpose(0, 2, 1) + load("tile_clip_pos_embed")[:, 1:])
     if "attention" in man:
         att, ids = man["attention"], load("generated_token_ids")
         n_ref, w = att["n_ref"], att["window"]
@@ -969,7 +1070,7 @@ if __name__ == "__main__":
     ap.add_argument("--image", type=Path, default=IMAGE)
     ap.add_argument("--prompt", help="default: the eval harness's prompt for the model")
     ap.add_argument("--base-size", type=int, default=1024)
-    ap.add_argument("--image-size", type=int, default=640)
+    ap.add_argument("--image-size", type=int, help="side of a tile (default: 640, for deepseek-ocr-2 768)")
     ap.add_argument("--no-crop-mode", action="store_true")
     ap.add_argument("--out", default="v1-test1-view")
     ap.add_argument("--guard", choices=["none", "release"],
@@ -980,6 +1081,7 @@ if __name__ == "__main__":
     ap.add_argument("--sdp", choices=["math", "default"], default="math")
     ap.add_argument("--no-deterministic", action="store_true")
     ap.add_argument("--detail-blocks", default="0,2", help="SAM blocks whose internals are dumped")
+    ap.add_argument("--detail-layers", default="0,23", help="deepseek-ocr-2: layers of the second tower whose internals are dumped")
     ap.add_argument("--detail-tiles", type=int, default=2,
                     help="tile call: tiles whose detail-block internals are kept (0: all, about 0.2 GB a tile; -1: none)")
     ap.add_argument("--stage-tiles", type=int, default=0,
@@ -993,7 +1095,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     spec = MODELS[args.model]
     args.model_dir = args.model_dir or HF_MODELS / spec["repo"]
-    for name in ("prompt", "guard", "max_new_tokens"):
+    for name in ("prompt", "guard", "max_new_tokens", "image_size"):
         if getattr(args, name) is None:
-            setattr(args, name, spec[name])
+            setattr(args, name, spec.get(name, 640))
     sys.exit(diff(*args.diff) if args.diff else check(args.check) if args.check else dump(args))
