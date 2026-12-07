@@ -1,9 +1,12 @@
-// Unlimited-OCR-2 end to end with the f16 cache (the engine default): the page sets of the goldens against the token
-// ids of the HF fp32 run, with the release's prompt and guards. Where they part, the first position and HF's margin
-// there are printed; every run must end with as many <PAGE> as pages and repeat itself bit for bit.
+// Unlimited-OCR-2 end to end with the f16 cache (--kv-f16): the page sets of the goldens against the token
+// ids of the HF fp32 run, with the release's prompt and guards. They may part only at a near tie of HF's (margin below
+// 0.1) and stay within an edit distance of a tenth of HF's tokens; every run must end with as many <PAGE> as pages and
+// repeat itself bit for bit.
 #include "engine.h"
 #include "npy.h"
 #include "test.h"
+
+#include <algorithm>
 
 using namespace eng;
 
@@ -39,12 +42,27 @@ int main(int argc, char ** argv) {
         size_t first = 0;
         while (first < n && first < want.count() && a.ids[first] == want.as<int64_t>()[first]) first++;
         const bool same = first == want.count() && n == want.count() && !a.hit_limit;
+        std::vector<size_t> row(want.count() + 1);   // edit distance of the ids to HF's
+        for (size_t j = 0; j < row.size(); j++) row[j] = j;
+        for (size_t i = 1; i <= n; i++) {
+            size_t diag = row[0];
+            row[0] = i;
+            for (size_t j = 1; j < row.size(); j++) {
+                const size_t up = row[j];
+                row[j] = std::min({ up + 1, row[j - 1] + 1, diag + (a.ids[i - 1] != want.as<int64_t>()[j - 1]) });
+                diag = up;
+            }
+        }
+        const size_t dist = row.back();
+        CHECK(same || (first < margin.count() && margin.as<float>()[first] < 0.1f && dist * 10 < want.count()));
         size_t n_page = 0;
         for (size_t at = a.text.find("<PAGE>"); at != std::string::npos; at = a.text.find("<PAGE>", at + 1)) n_page++;
         CHECK(!a.hit_limit && n_page == pages.size());
         printf("%-17s %zu page(s), %zu tokens (HF %zu), %s\n", s.name, pages.size(), n, want.count(),
-               same ? "ids equal to HF fp32" : ("first difference at " + std::to_string(first) + ", HF margin there " +
-                                                (first < margin.count() ? std::to_string(margin.as<float>()[first]) : std::string("-"))).c_str());
+               same ? "ids equal to HF fp32" : ("first difference at " + std::to_string(first) + ", token " +
+                                                (first < n ? std::to_string(a.ids[first]) : std::string("-")) + ", HF margin there " +
+                                                (first < margin.count() ? std::to_string(margin.as<float>()[first]) : std::string("-")) +
+                                                ", edit distance " + std::to_string(dist)).c_str());
         FILE * f = fopen((goldens + "/post/engine-kv16-" + s.name + ".txt").c_str(), "w");
         if (f) { fputs(a.text.c_str(), f); fclose(f); }
     }

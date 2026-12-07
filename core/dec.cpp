@@ -485,7 +485,7 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
     d->id = gpu_alloc(g, 4);
     d->slot1 = gpu_alloc(g, 8);
     d->ban = gpu_alloc(g, 4);
-    d->ops = dec_ops_open(g, { d->n_embd, d->n_head, d->n_expert, d->n_used, d->n_ff_exp, d->eps, kv_f16 });
+    d->ops = dec_ops_open(g, { d->n_embd, d->n_head, d->n_expert, d->n_used, d->n_ff_exp, d->eps, kv_f16, d->dash });
     reserve(d, 1);
     return d;
 }

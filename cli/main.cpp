@@ -1,5 +1,5 @@
 // ocr <image>... --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n]
-//     [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32]
+//     [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]
 // ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one document a line from
 // stdin (image paths separated by tabs) and answers each with "@@page <bytes>\n" and the text, so a caller can time
 // a warm page from outside.
@@ -8,7 +8,7 @@
 // --max-page-tokens and --no-page-guard set its page guard; --guard-window sets the window of one page and of
 // several. --plain is refused for it: its raw output is layout blocks.
 // Prompt, guard and output limit default to the model's release settings; --guard 0 switches the guard off.
-// --kv-f32 keeps the decoder's cache in f32, the reference regime, instead of f16.
+// The decoder's cache is f16, for Unlimited-OCR-2 f32 (the reference regime); --kv-f32 and --kv-f16 choose.
 #include "engine.h"
 #include "post.h"
 
@@ -26,7 +26,8 @@ int main(int argc, char ** argv) {
     std::string prompt, mode;
     std::vector<std::string> images;
     int guard = -1, guard_window = -1, max_tokens = -1, ctx = 0, max_page_tokens = -1;
-    bool stats = false, plain = false, kv_f16 = true, serve = false, page_guard = true;
+    bool stats = false, plain = false, serve = false, page_guard = true;
+    int kv_f16 = -1;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto val = [&]() -> const char * {
@@ -44,7 +45,8 @@ int main(int argc, char ** argv) {
         else if (a == "--no-page-guard") page_guard = false;
         else if (a == "--stats") stats = true;
         else if (a == "--plain") plain = true;
-        else if (a == "--kv-f32") kv_f16 = false;
+        else if (a == "--kv-f32") kv_f16 = 0;
+        else if (a == "--kv-f16") kv_f16 = 1;
         else if (a == "--serve") serve = true;
         else if (a == "--mode") {
             mode = val();
@@ -54,7 +56,7 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if ((images.empty() && !serve) || lm.empty() || mmproj.empty() || ctx < 0) {
-        fprintf(stderr, "usage: %s <image>... | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32]\n", argv[0]);
+        fprintf(stderr, "usage: %s <image>... | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
         return 2;
     }
     engine * e = engine_open(lm, mmproj, (uint32_t) ctx, err, kv_f16);

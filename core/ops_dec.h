@@ -14,6 +14,7 @@ struct dec_dims {
     uint32_t n_embd, n_head, n_expert, n_used, n_ff_exp;
     float    eps;      // of the RMS norms
     bool     kv_f16;   // the cache holds f16 keys and values, else f32
+    bool     dash = false;   // routed attention only: no scores of a dense prefill
 };
 
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims);

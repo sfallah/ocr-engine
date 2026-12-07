@@ -61,7 +61,7 @@ page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-
 | `--max-tokens n` | stop after n tokens |
 | `--plain` | drop the grounding tags from the output (not for Unlimited-OCR-2) |
 | `--stats` | print token counts and timings to stderr |
-| `--kv-f32` | keep the attention cache in f32 |
+| `--kv-f32`, `--kv-f16` | the attention cache in f32 or f16; default f16, for Unlimited-OCR-2 f32 |
 | `--serve` | load once, then read one document a line from stdin (image paths separated by tabs) and answer each with `@@page <bytes>` and the text |
 
 ## Tests

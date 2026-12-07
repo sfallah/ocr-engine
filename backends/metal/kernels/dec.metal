@@ -716,7 +716,7 @@ kernel void dash_route(constant DashRouteArgs & a [[buffer(0)]], device const fl
     n_cand = simd_sum(n_cand);
     if (n_cand == 0) n_cand = n_rem;   // no candidate: every remote block is one
     else for (uint b = ti; b < n_rem; b += 32) if (!cs[b]) xs[b] = -INFINITY;
-    const uint m = min(n_cand, 16u), keep = min(m, 12u);
+    uint m = min(n_cand, 16u);
     float xv[16];
     uint xi[16];
     for (uint r = 0; r < m; ++r) {   // the best left, ties to the lower block
@@ -725,9 +725,15 @@ kernel void dash_route(constant DashRouteArgs & a [[buffer(0)]], device const fl
         for (uint b = ti; b < n_rem; b += 32) if (xs[b] > best) { best = xs[b]; bi = b; }
         const float bv = simd_max(best);
         const uint pick = simd_min(best == bv ? bi : 0xffffffffu);
+        if (pick == 0xffffffffu) { m = r; break; }   // nothing finite is left
         if (pick % 32 == ti) xs[pick] = -INFINITY;
         xv[r] = bv;
         xi[r] = pick;
+    }
+    const uint keep = min(m, 12u);
+    if (m == 0) {
+        if (ti == 0) sel[0] = 0;
+        return;
     }
     // entmax-1.5 over the m sorted values, in the reference's order
     float x[16], tau[16], s1 = 0, s2 = 0;

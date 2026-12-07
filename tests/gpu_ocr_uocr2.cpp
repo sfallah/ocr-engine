@@ -1,15 +1,17 @@
-// End to end with Unlimited-OCR-2 and the f32 cache: the page sets of the goldens through the engine against the token
+// End to end with Unlimited-OCR-2 and its default, the f32 cache: the page sets of the goldens through the engine against the token
 // ids of the HF fp32 run, with the release's prompt and guards.
 #include "engine.h"
 #include "npy.h"
 #include "test.h"
+
+#include <algorithm>
 
 using namespace eng;
 
 int main(int argc, char ** argv) {
     const std::string dir = test_arg(argc, argv, 1) + "/baidu/", goldens = test_arg(argc, argv, 2);
     std::string err;
-    engine * e = engine_open(dir + "unlimited-ocr-2-bf16.gguf", dir + "mmproj-unlimited-ocr-2-bf16.gguf", 0, err, false);
+    engine * e = engine_open(dir + "unlimited-ocr-2-bf16.gguf", dir + "mmproj-unlimited-ocr-2-bf16.gguf", 0, err);   // the default: f32
     CHECK(e != nullptr);
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     const ocr_params defaults = engine_defaults(e);
@@ -53,6 +55,21 @@ int main(int argc, char ** argv) {
                b.encode_ms, b.prefill_ms, m > 1 ? (m - 1) / (b.decode_ms - b.first_token_ms) * 1e3 : 0.0);
         FILE * f = fopen((goldens + "/post/engine-" + s.name + ".txt").c_str(), "w");
         if (f) { fputs(b.text.c_str(), f); fclose(f); }
+    }
+    {   // the page guard: 40 tokens a page, then <PAGE> is forced, the end token after the last page
+        std::vector<image_u8> pages(3);
+        for (size_t i = 0; i < 3; i++) CHECK(image_load(goldens + "/image/eval/uocr2-paper-p" + std::to_string(i + 1) + ".png", pages[i], err, false));
+        ocr_params p = defaults;
+        ocr_result full, a, b;
+        CHECK(engine_ocr_pages(e, pages, p, full, err));
+        p.max_page_tokens = 40;
+        CHECK(engine_ocr_pages(e, pages, p, a, err) && engine_ocr_pages(e, pages, p, b, err) && b.ids == a.ids);
+        CHECK(a.ids.size() == 3 * 41 + 1 && !a.hit_limit);
+        if (a.ids.size() == 124 && full.ids.size() > 41) {
+            CHECK(std::equal(a.ids.begin(), a.ids.begin() + 41, full.ids.begin()));   // the same up to the first forced token
+            CHECK(a.ids[41] == a.ids[0] && a.ids[82] == a.ids[0]);
+        }
+        printf("page guard        3 page(s), 40 tokens a page: %zu tokens\n", a.ids.size());
     }
     engine_close(e);
     return test_result("gpu_ocr_uocr2");

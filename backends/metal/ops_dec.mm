@@ -80,7 +80,7 @@ size_t dec_grouped_rows(const dec_ops * o, uint32_t n) { return dec_rows((size_t
 void dec_ops_reserve(dec_ops * o, uint32_t n) {
     if (n <= o->cap) return;
     const size_t scores = dec_rows(std::min(n, Q_BLOCK)) * o->dm.n_head * n * 4;   // op_dec_attn's, at most
-    if (scores > o->scores_cap) {
+    if (scores > o->scores_cap && !o->dm.dash) {
         gpu_free(o->g, o->scores);
         o->scores = gpu_alloc(o->g, scores);
         o->scores_cap = scores;

@@ -42,7 +42,7 @@ static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-engine * engine_open(const std::string & lm_path, const std::string & mmproj_path, uint32_t n_ctx, std::string & err, bool kv_f16) {
+engine * engine_open(const std::string & lm_path, const std::string & mmproj_path, uint32_t n_ctx, std::string & err, int kv_f16) {
     engine * e = new engine;
     bool ok = e->lm.open(lm_path, err) && e->mm.open(mmproj_path, err) && e->tok.load(e->lm, err);
     if (ok) {
@@ -95,7 +95,7 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
     if (ok) {
         e->pixels = gpu_alloc(e->g, 3ull * 1024 * 1024 * 4);
     }
-    ok = ok && (e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, n_ctx, false, err, kv_f16)) != nullptr;
+    ok = ok && (e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, n_ctx, false, err, kv_f16 < 0 ? !e->dash : kv_f16 != 0)) != nullptr;
     if (!ok) { engine_close(e); return nullptr; }
     return e;
 }
@@ -223,20 +223,23 @@ bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
     const size_t n = pages.size(), c = dec_n_embd(e->dec);
     const bool tiled = p.pages == PAGES_TILES || (p.pages == PAGES_AUTO && n == 1);
     std::vector<image_views> views(n);
-    std::vector<view_layout> layouts(n);
+    std::vector<view_layout> layouts(n, { 1024, e->tile, true, 1, 1, true });
+    prompt_plan plan;
+    const auto fits = [&] {
+        if (!build_prompt_pages(e->tok, p.prompt, layouts, plan, err)) return false;
+        out.n_prompt = (int) plan.ids.size();
+        if (plan.ids.size() + 1 <= e->n_ctx) return true;
+        err = "the document has " + std::to_string(plan.ids.size()) + " prompt positions, the context holds " + std::to_string(e->n_ctx);
+        return false;
+    };
+    if (!tiled && !fits()) return false;   // one view a page: known before the pages are read
     for (size_t i = 0; i < n; i++) {
         // a page without tiles is padded straight to the global view, as the release does
         const image_mode mode = tiled ? image_mode{ 1024, e->tile, true } : image_mode{ 1024, 1024, false };
         if (!image_preprocess(pages[i], mode, views[i], err, e->min_tiles, e->max_tiles, e->tile)) return false;
         layouts[i] = { 1024, e->tile, true, views[i].cols, views[i].rows, true };
     }
-    prompt_plan plan;
-    if (!build_prompt_pages(e->tok, p.prompt, layouts, plan, err)) return false;
-    out.n_prompt = (int) plan.ids.size();
-    if (plan.ids.size() + 1 > e->n_ctx) {
-        err = "the document has " + std::to_string(plan.ids.size()) + " prompt positions, the context holds " + std::to_string(e->n_ctx);
-        return false;
-    }
+    if (tiled && !fits()) return false;
     dec_reserve(e->dec, (uint32_t) plan.ids.size());
     out.preprocess_ms = now_ms() - t0;
 
@@ -263,6 +266,7 @@ bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
         const gbuf image = feat.id ? enc_clip_run(e->clip, feat, (uint32_t) ng, 1, err) : gbuf();
         if (!image.id) return false;
         gpu_read(e->g, image, &glob[i * ng * c], ng * c * 4);
+        views[i] = image_views();
     }
     grow(e->g, e->doc_global, e->doc_global_bytes, dec_rows(n * ng) * c * 4);
     gpu_write(e->g, e->doc_global, glob.data(), glob.size() * 4);

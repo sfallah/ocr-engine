@@ -41,7 +41,9 @@ static gbuf add_buffer(gpu * g, id<MTLBuffer> b) {
 }
 
 gbuf gpu_alloc(gpu * g, size_t bytes) {
-    return add_buffer(g, [g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared]);
+    id<MTLBuffer> b = [g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared];
+    if (!b) { NSLog(@"not enough memory for a buffer of %zu bytes", bytes); abort(); }
+    return add_buffer(g, b);
 }
 
 void gpu_free(gpu * g, gbuf b) {

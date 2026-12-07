@@ -37,9 +37,9 @@ struct ocr_result {
 
 // n_ctx is the number of positions the decoder's cache holds: the longest sequence, or for a model with a
 // sliding window the longest prompt plus the window. 0 sizes it for the model's largest page and output.
-// kv_f16 keeps that cache in f16 (dec_open): half the memory and faster decoding, outside the reference regime;
-// false keeps the f32 cache of the reference regime.
-engine * engine_open(const std::string & lm_path, const std::string & mmproj_path, uint32_t n_ctx, std::string & err, bool kv_f16 = true);
+// kv_f16 = 1 keeps that cache in f16 (dec_open): half the memory and faster decoding, outside the reference regime;
+// 0 keeps the f32 cache of the reference regime. -1 is the model's default: f32 for Unlimited-OCR-2, f16 otherwise.
+engine * engine_open(const std::string & lm_path, const std::string & mmproj_path, uint32_t n_ctx, std::string & err, int kv_f16 = -1);
 void     engine_close(engine * e);
 
 // What the model's release runs with: its tiled mode, its prompt, its repetition guard, its output limit.

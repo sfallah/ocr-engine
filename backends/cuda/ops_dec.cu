@@ -1185,7 +1185,7 @@ void dec_ops_reserve(dec_ops * o, uint32_t n) {
     if (n <= o->cap) return;
     uint32_t qb;
     const size_t scores = prefill_scores(o->dm.n_head, n, qb);
-    if (scores > o->scores_cap) {
+    if (scores > o->scores_cap && !o->dm.dash) {
         gpu_free(o->g, o->scores);
         o->scores_cap = scores;
         o->scores = gpu_alloc(o->g, scores);
@@ -1530,7 +1530,7 @@ __global__ void k_dash_route(dash_route_args a, const float4 * IQ, const float4 
     for (int m = 16; m; m >>= 1) n_cand += __shfl_xor_sync(0xffffffffu, n_cand, m);
     if (n_cand == 0) n_cand = n_rem;   // no candidate: every remote block is one
     else for (uint32_t b = ti; b < n_rem; b += 32) if (!cs[b]) xs[b] = -INFINITY;
-    const uint32_t m = min(n_cand, DASH_TOP_M), keep = min(m, DASH_KEEP);
+    uint32_t m = min(n_cand, DASH_TOP_M);
     float xv[16];
     uint32_t xi[16];
     for (uint32_t r = 0; r < m; ++r) {   // the best left, ties to the lower block
@@ -1539,9 +1539,15 @@ __global__ void k_dash_route(dash_route_args a, const float4 * IQ, const float4 
         for (uint32_t b = ti; b < n_rem; b += 32) if (xs[b] > best) { best = xs[b]; bi = b; }
         const float bv = warp_max(best);
         const uint32_t pick = warp_min_u(best == bv ? bi : NONE);
+        if (pick == NONE) { m = r; break; }   // nothing finite is left
         if (pick % 32 == ti) xs[pick] = -INFINITY;
         xv[r] = bv;
         xi[r] = pick;
+    }
+    const uint32_t keep = min(m, DASH_KEEP);
+    if (m == 0) {
+        if (ti == 0) sel[0] = 0;
+        return;
     }
     // entmax-1.5 over the m sorted values, in the reference's order
     float x[16], tau[16], s1 = 0, s2 = 0;
