@@ -1,0 +1,15 @@
+# the environment the HF reference runs and dumps of Unlimited-OCR-2 are made with (Spark, linux/aarch64, CUDA 13.0)
+# pins from the model card (README.md:85-88, :127); pillow and numpy as in the other two files
+--index-url https://download.pytorch.org/whl/cu130
+--extra-index-url https://pypi.org/simple
+torch==2.13.0+cu130
+torchvision==0.28.0+cu130
+transformers==4.52.1
+tokenizers==0.21.4
+huggingface-hub==0.36.0
+addict==2.4.0
+einops==0.8.2
+easydict==1.13
+pymupdf==1.27.2.2
+numpy==2.5.1
+pillow==12.3.0

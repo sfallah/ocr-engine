@@ -1,6 +1,7 @@
 // The decoder on the ops of ops_dec.h: weights, cache and the order of the stages; the kernels are the backend's.
 #include "dec.h"
 #include "ops_dec.h"
+#include "pages.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +18,7 @@ struct layer_w {
     gweight  gate, up, down;               // the dense FFN, or the shared expert of a MoE layer
     uint32_t n_ff = 0;                     // their width
     gweight  router, gate_e, up_e, down_e; // MoE layer only
+    gweight  dq, dk, dq_norm, dk_norm, dhead;   // routed attention only
 };
 
 } // namespace
@@ -50,6 +52,20 @@ struct decoder {
     bool     warm = false;       // a step ran since the last prefill
     bool     prof = false;
     double   prof_ms[DEC_T_COUNT] = {};
+
+    // routed attention (Unlimited-OCR-2): the rotation table holds the rows of the sequence's page coordinates
+    bool        dash = false;
+    int32_t     page_id = -1, image_id = -1;
+    float       dash_eps = 0, inv_sigma = 1;
+    std::vector<float> idx_scale, floor;   // per layer
+    page_rope   prope;
+    page_layout lay;                       // of the prompt
+    page_cursor cur, cur_before;           // at the latest position, and before the latest step
+    std::vector<uint8_t> has_page;         // the prompt has an image block of the page
+    gbuf        ikc, kbar;                 // [n_layer][dec_rows(n_ctx)][128] router keys, [n_layer][n_ctx / 32 + 1][128] summaries
+    gbuf        pages;                     // [prompt blocks] int2
+    size_t      pages_cap = 0;
+    gbuf        iq, qp, dsel;              // scratch: router queries, query pages, selections
 };
 
 namespace {
@@ -70,6 +86,18 @@ void begin(decoder * d, uint32_t n_ref) {
 }
 
 gbuf hidden(const decoder * d, uint32_t i) { return d->hid[d->keep ? i : i & 1]; }
+
+gbuf ikc(const decoder * d, uint32_t il, uint32_t row) { return at(d->ikc, ((size_t) il * dec_rows(d->n_ctx) + row) * DASH_DIM); }
+gbuf kbar(const decoder * d, uint32_t il) { return at(d->kbar, (size_t) il * (d->n_ctx / DASH_BLOCK + 1) * DASH_DIM); }
+
+// the query page the route gets: none if no image block of the prompt holds it (every block is a candidate then)
+int32_t route_page(const decoder * d, int32_t q) { return q >= 0 && (size_t) q < d->has_page.size() && d->has_page[q] ? q : -1; }
+
+void rope_row(const decoder * d, int32_t tok, int32_t page, float * row) {
+    float cs[64], sn[64];
+    page_rope_row(d->prope, tok, page, cs, sn);
+    for (int j = 0; j < 64; j++) { row[2 * j] = cs[j]; row[2 * j + 1] = sn[j]; }
+}
 
 void mark(decoder * d, dec_stage s) {
     if (!d->prof) return;
@@ -95,6 +123,7 @@ void reserve(decoder * d, uint32_t n) {
     d->xg = buf(grouped * c); d->down = buf(grouped * c);
     d->log = buf((size_t) n * d->n_expert);
     d->sel = buf(picks); d->wsel = buf(picks);
+    if (d->dash) { d->iq = buf(rows * DASH_DIM); d->qp = buf(n); d->dsel = buf((size_t) n * sizeof(dash_sel) / 4); }
     dec_ops_reserve(d->ops, n);
     d->cap = n;
 }
@@ -118,6 +147,21 @@ void attn_core(decoder * d, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32_t
 
 void attend(decoder * d, uint32_t il, gbuf r, gbuf y, uint32_t n, uint32_t pos0);
 
+// the router vectors of positions pos0.. from the normed rows xn
+void router_vectors(decoder * d, const layer_w & w, gbuf xn, gbuf iq, gbuf ik, uint32_t n, uint32_t pos0) {
+    op_dec_linear(d->ops, xn, w.dq, iq, {}, n, d->n_embd, DASH_DIM);
+    op_dec_linear(d->ops, xn, w.dk, ik, {}, n, d->n_embd, DASH_DIM);
+    op_dec_dash_qk(d->ops, iq, w.dq_norm, ik, w.dk_norm, d->rope, n, pos0, d->dash_eps);
+}
+
+// the summaries of the blocks positions pos0.. complete, then the selections of their queries
+void route(decoder * d, uint32_t il, gbuf iq, gbuf keys, gbuf sel, gbuf z, uint32_t n, uint32_t pos0) {
+    const uint32_t first = pos0 / DASH_BLOCK, end = (pos0 + n) / DASH_BLOCK;
+    op_dec_dash_summary(d->ops, keys, d->layers[il].dhead, kbar(d, il), first, end - first);
+    op_dec_dash_route(d->ops, iq, kbar(d, il), d->pages, d->qp, sel, z, n, pos0, (uint32_t) d->lay.blk_min.size(), (pos0 + n + DASH_BLOCK - 1) / DASH_BLOCK,
+                      d->idx_scale[il], d->floor[il], d->inv_sigma);
+}
+
 // y = (r +) the attention of layer il over the normed rows xn, which become positions pos0.. of the cache
 void attention(decoder * d, uint32_t il, gbuf xn, gbuf r, gbuf y, uint32_t n, uint32_t pos0) {
     const layer_w & w = d->layers[il];
@@ -131,6 +175,15 @@ void attention(decoder * d, uint32_t il, gbuf xn, gbuf r, gbuf y, uint32_t n, ui
     op_dec_rope(d->ops, d->rope, d->q, k, n, pos0);
     if (d->kv16) op_dec_store_kv(d->ops, k, v, kc, vc, n);
     mark(d, DEC_T_QKV);
+    if (d->dash) {
+        router_vectors(d, w, xn, d->iq, ikc(d, il, pos0), n, pos0);
+        route(d, il, d->iq, ikc(d, il, 0), d->dsel, {}, n, pos0);
+        op_dec_dash_attn(d->ops, d->q, cache(d, d->kc, il, 0), cache(d, d->vc, il, 0), d->dsel, d->att, n, pos0, d->kv16);
+        mark(d, DEC_T_ATTN);
+        op_dec_linear(d->ops, d->att, w.o, y, r, n, c, c);
+        mark(d, DEC_T_ATTN_OUT);
+        return;
+    }
     attend(d, il, r, y, n, pos0);
 }
 
@@ -203,7 +256,7 @@ void moe(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t n) {
 // A decode step fuses each norm with the op after it; the backend gives the same bits either way.
 void layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t pos0) {
     const layer_w & w = d->layers[il];
-    if (n == 1) {
+    if (n == 1 && !d->dash) {
         const uint32_t r = cache_row(d, pos0);
         op_dec_attn_in_step(d->ops, x, w.attn_norm, d->xn, w.q, w.k, w.v, d->rope, d->q, cache(d, d->kc, il, r), cache(d, d->vc, il, r), pos0);
         mark(d, DEC_T_QKV);
@@ -227,6 +280,53 @@ void forward(decoder * d, uint32_t n, uint32_t pos0) {
     op_dec_norm_linear_step(d->ops, at(hidden(d, d->n_layer), (size_t) (n - 1) * d->n_embd), d->out_norm, d->hn, d->head, d->logits, d->n_vocab);
     mark(d, DEC_T_HEAD);
     d->n_pos = pos0 + n;
+}
+
+// the page coordinates of ids: rotation rows and query pages of every position, page ranges of the prompt's blocks
+bool coords(decoder * d, const int32_t * ids, uint32_t n, uint32_t n_ref, std::string & err) {
+    n_ref = std::min(n_ref, n);
+    std::vector<uint8_t> img(n_ref);
+    for (uint32_t i = 0; i < n_ref; i++) img[i] = ids[i] == d->image_id;
+    if (!page_layout_build(ids, img.data(), n_ref, d->page_id, DASH_BLOCK, d->lay, err)) return false;
+    const page_layout & l = d->lay;
+    d->has_page.assign(l.n_pages + 1, 0);
+    for (size_t b = 0; b < l.blk_min.size(); b++)
+        for (int32_t p = l.blk_min[b]; p >= 0 && p <= l.blk_max[b]; p++) d->has_page[p] = 1;
+    std::vector<float> tab((size_t) n * 128);
+    std::vector<int32_t> qp(n);
+    for (uint32_t t = 0; t < n_ref; t++) {
+        rope_row(d, l.tok[t], l.page[t], &tab[(size_t) t * 128]);
+        qp[t] = route_page(d, l.query_page[t]);
+    }
+    d->cur = page_cursor_start(l);
+    for (uint32_t t = n_ref; t < n; t++) {   // generated positions: the decode state machine
+        page_advance(l, d->cur, ids[t], d->page_id);
+        rope_row(d, d->cur.tok, d->cur.page, &tab[(size_t) t * 128]);
+        qp[t] = route_page(d, page_query(l, d->cur));
+    }
+    d->cur_before = d->cur;
+    std::vector<int32_t> pg;
+    for (size_t b = 0; b < l.blk_min.size(); b++) { pg.push_back(l.blk_min[b]); pg.push_back(l.blk_max[b]); }
+    if (pg.size() > d->pages_cap) {
+        gpu_free(d->g, d->pages);
+        d->pages_cap = pg.size();
+        d->pages = gpu_alloc(d->g, d->pages_cap * 4);
+    }
+    gpu_write(d->g, d->pages, pg.data(), pg.size() * 4);
+    gpu_write(d->g, d->rope, tab.data(), tab.size() * 4);
+    gpu_write(d->g, d->qp, qp.data(), qp.size() * 4);
+    return true;
+}
+
+// a decode step at position pos holds id: its rotation row and query page
+void step_coords(decoder * d, int32_t id, uint32_t pos) {
+    d->cur_before = d->cur;
+    page_advance(d->lay, d->cur, id, d->page_id);
+    float row[128];
+    rope_row(d, d->cur.tok, d->cur.page, row);
+    const int32_t qp = route_page(d, page_query(d->lay, d->cur));
+    gpu_write(d->g, at(d->rope, (size_t) pos * 128), row, sizeof row);
+    gpu_write(d->g, d->qp, &qp, 4);
 }
 
 } // namespace
@@ -259,6 +359,22 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         n_used < 1 || n_used > 7 || hd * n_head != n_embd || hd % 32 || window < 0 || n_seq < 1) {
         err = "the language model has a shape the decoder does not support";
         return nullptr;
+    }
+
+    // routed attention: the reference's block, window and budgets, as the kernels have them
+    int64_t dash_block = 0;
+    const std::string pd = p + "attention.dash.", pr = p + "rope.page2d.";
+    const bool dash = lm.get_int(pd + "block_size", dash_block);
+    if (dash) {
+        int64_t local = 0, top_m = 0, top_k = 0, dim = 0;
+        std::string_view stage0, freq;
+        lm.get_int(pd + "local_blocks", local); lm.get_int(pd + "top_m", top_m); lm.get_int(pd + "top_k", top_k); lm.get_int(pd + "index_dim", dim);
+        lm.get_str(pd + "stage0", stage0); lm.get_str(pr + "token_freq_mode", freq);
+        if (dash_block != DASH_BLOCK || local != DASH_LOCAL || top_m != DASH_TOP_M || top_k != DASH_KEEP || dim != DASH_DIM || hd != 128 || stage0 != "head_cls" ||
+            freq != "resample" || window != 0 || n_ctx > 4096 * DASH_BLOCK) {
+            err = "the language model's routed attention has a form the decoder does not support";
+            return nullptr;
+        }
     }
 
     decoder * d = new decoder;
@@ -302,6 +418,13 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
             w.up_e = tensor(lm, lm_buf, b + "ffn_up_exps.weight", TENSOR_BF16, { c, (uint64_t) n_ff_exp, (uint64_t) n_expert });
             w.down_e = tensor(lm, lm_buf, b + "ffn_down_exps.weight", TENSOR_BF16, { (uint64_t) n_ff_exp, c, (uint64_t) n_expert });
         }
+        if (dash) {
+            w.dq = mat(b + "dash_q.weight", c, DASH_DIM);
+            w.dk = mat(b + "dash_k.weight", c, DASH_DIM);
+            w.dq_norm = tensor(lm, lm_buf, b + "dash_q_norm.weight", TENSOR_F32, { DASH_DIM });
+            w.dk_norm = tensor(lm, lm_buf, b + "dash_k_norm.weight", TENSOR_F32, { DASH_DIM });
+            w.dhead = tensor(lm, lm_buf, b + "dash_head.weight", TENSOR_F32, { DASH_DIM });
+        }
         d->layers.push_back(w);
     }
     d->tok_embd = mat("token_embd.weight", c, n_vocab);
@@ -312,11 +435,39 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
     d->newline = mm.tensor("v.image_newline") ? tensor(mm, mm_buf, "v.image_newline", TENSOR_F32, { c }) : d->separator;
     if (!err.empty()) { delete d; return nullptr; }
 
+    if (dash) {
+        uint64_t n_s = 0, n_f = 0, n_t = 0, n_p = 0;
+        const float * sc = (const float *) lm.get_arr(pd + "scale", GGUF_F32, n_s), * fl = (const float *) lm.get_arr(pd + "floor", GGUF_F32, n_f);
+        const float * it = (const float *) lm.get_arr(pr + "inv_freq_token", GGUF_F32, n_t), * ip = (const float *) lm.get_arr(pr + "inv_freq_page", GGUF_F32, n_p);
+        int64_t img = -1, pg = -1, mod = 0;
+        float sigma = 0;
+        if (!sc || !fl || !it || !ip || n_s != (uint64_t) n_layer || n_f != (uint64_t) n_layer || n_t + n_p != 64 || !lm.get_int(pd + "image_token_id", img) ||
+            !lm.get_int(pd + "page_token_id", pg) || !lm.get_int(pr + "page_mod", mod) || !lm.get_f32(pd + "sigma", sigma) ||
+            !lm.get_f32(pd + "norm_epsilon", d->dash_eps) || sigma <= 0) {
+            err = "the language model lacks a key of its routed attention";
+            delete d;
+            return nullptr;
+        }
+        d->dash = true;
+        d->image_id = (int32_t) img; d->page_id = (int32_t) pg;
+        d->inv_sigma = (float) (1.0 / sigma);
+        for (int64_t il = 0; il < n_layer; il++) {
+            d->idx_scale.push_back((float) (sc[il] / std::sqrt((double) DASH_DIM)));
+            d->floor.push_back(fl[il]);
+        }
+        d->prope.inv_tok.assign(it, it + n_t);
+        d->prope.inv_page.assign(ip, ip + n_p);
+        d->prope.page_mod = (int32_t) mod;
+        d->ikc = gpu_alloc(g, (size_t) n_layer * dec_rows(d->n_ctx) * DASH_DIM * 4);
+        d->kbar = gpu_alloc(g, (size_t) n_layer * (d->n_ctx / DASH_BLOCK + 1) * DASH_DIM * 4);
+    }
+
     // Angles in double from the definition, pos * base^(-j / half), then cos and sin rounded once to f32: the
     // table is the float64 reference rounded to f32.
+    // With the routed attention the rows follow the page coordinates of the sequence, written as it goes.
     const uint32_t half = (uint32_t) hd / 2;
-    std::vector<float> tab((size_t) n_seq * half * 2);
-    for (uint32_t pos = 0; pos < n_seq; pos++) {
+    std::vector<float> tab((size_t) (dash ? dec_rows(d->n_ctx) : n_seq) * half * 2);
+    for (uint32_t pos = 0; pos < n_seq && !dash; pos++) {
         for (uint32_t j = 0; j < half; j++) {
             const double ang = pos * std::pow(ROPE_BASE, -(double) j / half);
             tab[((size_t) pos * half + j) * 2] = (float) std::cos(ang);
@@ -343,7 +494,7 @@ void dec_close(decoder * d) {
     if (!d) return;
     gpu * g = d->g;
     for (gbuf b : d->scratch) gpu_free(g, b);
-    for (gbuf b : { d->rope, d->kc, d->vc, d->hn, d->logits, d->id, d->slot1, d->ban }) gpu_free(g, b);
+    for (gbuf b : { d->rope, d->kc, d->vc, d->hn, d->logits, d->id, d->slot1, d->ban, d->ikc, d->kbar, d->pages }) gpu_free(g, b);
     dec_ops_close(d->ops);
     delete d;
 }
@@ -362,10 +513,12 @@ bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles,
 bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err) {
     const size_t n = plan.slots.size();
     if (n == 0 || n > d->n_ctx) { err = "the prompt has " + std::to_string(n) + " positions, the context holds " + std::to_string(d->n_ctx); return false; }
+    // one global view per separator: with several pages they follow each other in the buffer
+    const int32_t n_views = std::max<int32_t>(1, (int32_t) std::count_if(plan.slots.begin(), plan.slots.end(), [](const prompt_slot & s) { return s.kind == SLOT_SEPARATOR; }));
     for (const prompt_slot & s : plan.slots) {
         const bool ok = s.index >= 0 &&
                         (s.kind == SLOT_TOKEN ? (uint32_t) s.index < d->n_vocab :
-                         s.kind == SLOT_GLOBAL ? global.id != 0 && s.index < plan.n_global * plan.n_global :
+                         s.kind == SLOT_GLOBAL ? global.id != 0 && s.index < n_views * plan.n_global * plan.n_global :
                          s.kind == SLOT_LOCAL ? tiles.id != 0 : s.kind == SLOT_NEWLINE || s.kind == SLOT_SEPARATOR);
         if (!ok) {
             err = s.kind == SLOT_LOCAL && tiles.id == 0 ? "the prompt has tile features but no tile buffer was given" : "the prompt has a slot outside its sources";
@@ -374,6 +527,7 @@ bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf
     }
     reserve(d, (uint32_t) n);
     begin(d, n_ref);
+    if (d->dash && !coords(d, plan.ids.data(), (uint32_t) n, n_ref, err)) return false;
     embed(d, plan, global, tiles, hidden(d, 0));
     forward(d, (uint32_t) n, 0);
     d->pending = -1;
@@ -395,6 +549,7 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
         if (d->n_pos == d->n_end) return -1;
         const uint32_t slot[2] = { SLOT_TOKEN, (uint32_t) d->pending };
         gpu_write(g, d->slot1, slot, sizeof slot);
+        if (d->dash) step_coords(d, d->pending, d->n_pos);
         if (record) gpu_record_begin(g);
         embed_slots(d, d->slot1, {}, {}, hidden(d, 0), 1);
         forward(d, 1, d->n_pos);
@@ -407,8 +562,11 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
     return d->pending;
 }
 
+void dec_replace(decoder * d, int32_t token) { d->pending = token; }
+
 void dec_rewind(decoder * d, int32_t token) {
     d->n_pos--;
+    d->cur = d->cur_before;
     d->pending = token;
 }
 
@@ -465,6 +623,20 @@ void dec_layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t n_
     begin(d, n_ref);
     layer(d, il, x, y, n, 0);
 }
+
+bool dec_dash_coords(decoder * d, const std::vector<int32_t> & ids, uint32_t n_ref, std::string & err) {
+    if (!d->dash) { err = "the decoder has no routed attention"; return false; }
+    reserve(d, (uint32_t) ids.size());
+    return coords(d, ids.data(), (uint32_t) ids.size(), n_ref, err);
+}
+
+void dec_dash_router(decoder * d, uint32_t il, gbuf xn, gbuf iq, gbuf ik, uint32_t n) { router_vectors(d, d->layers[il], xn, iq, ik, n, 0); }
+
+void dec_dash_route(decoder * d, uint32_t il, gbuf iq, gbuf ik, gbuf sel, gbuf z, uint32_t n) { route(d, il, iq, ik, sel, z, n, 0); }
+
+void dec_dash_attn(decoder * d, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n) { op_dec_dash_attn(d->ops, q, k, v, sel, y, n, 0, false); }
+
+gbuf dec_dash_sel(decoder * d) { return d->dsel; }
 
 void dec_final_norm(decoder * d, gbuf x, gbuf y, uint32_t n) { op_dec_rmsnorm(d->ops, x, d->out_norm, y, n); }
 

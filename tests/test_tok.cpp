@@ -106,6 +106,46 @@ int main(int argc, char ** argv) {
         n_skip_gguf += (flags & SKIP_GGUF) != 0;
     }
 
+    // Unlimited-OCR-2: the same checks on goldens around its four user-defined tokens (dump_uocr2_host_goldens.py)
+    gguf_file f2;
+    tokenizer tok2;
+    CHECK(f2.open(test_arg(argc, argv, 1) + "/baidu/unlimited-ocr-2-bf16.gguf", err) && tok2.load(f2, err));
+    if (!err.empty()) fprintf(stderr, "%s\n", err.c_str());
+    CHECK_EQ(tok2.token_id("<PAGE>"), 128827);
+    CHECK(tok2.encode("a<PAGE>b<image>c", false, true) == (std::vector<int32_t>{ 67, 128827, 68, 128815, 69 }));
+    CHECK(tok2.encode("a<PAGE>b<image>c", false, false) == (std::vector<int32_t>{ 67, 128827, 68, 30, 10253, 32, 69 }));
+    const int32_t page_eos[] = { 128827, 1 };
+    CHECK(tok2.decode(page_eos, 2, false) == "<PAGE>");
+    bin_reader enc2(test_arg(argc, argv, 2) + "/uocr2-host/tok/encode.bin"), dec2(test_arg(argc, argv, 2) + "/uocr2-host/tok/decode.bin");
+    CHECK(enc2.ok() && dec2.ok());
+    int n_encode2 = 0, n_decode2 = 0, n_plain2 = 0;
+    if (enc2.ok() && dec2.ok()) {
+        for (int g = enc2.i32(); g > 0; g--) str(enc2);
+        n_encode2 = enc2.i32();
+        for (int c = 0; c < n_encode2; c++) {
+            enc2.i32();
+            const int flags = enc2.i32();
+            const std::string text = str(enc2);
+            const std::vector<int32_t> want = enc2.i32s();
+            const std::vector<int32_t> plain = flags & PLAIN ? enc2.i32s() : want;
+            n_plain2 += (flags & PLAIN) != 0;
+            const std::vector<int32_t> got = tok2.encode(text, false, true);
+            check_case(got == want, "uocr2 encode", c, text);
+            check_case(tok2.encode(text, false, false) == plain, "uocr2 encode without special tokens", c, text);
+            check_case(tok2.decode(got.data(), got.size()) == text, "uocr2 decode of encode", c, text);
+        }
+        n_decode2 = dec2.i32();
+        for (int c = 0; c < n_decode2; c++) {
+            const int flags = dec2.i32();
+            const std::vector<int32_t> ids = dec2.i32s();
+            const std::string text = str(dec2);
+            const std::string skip = flags & SKIP ? str(dec2) : text;
+            check_case(tok2.decode(ids.data(), ids.size()) == text, "uocr2 decode", c, text);
+            check_case(tok2.decode(ids.data(), ids.size(), false) == skip, "uocr2 decode without special tokens", c, text);
+        }
+    }
+    CHECK(n_encode2 > 200 && n_decode2 > 200 && n_plain2 > 20);
+
     printf("tok: %d encode cases:", n_encode);
     for (size_t g = 0; g < groups.size(); g++) printf(" %s %d%s", groups[g].c_str(), per_group[g], g + 1 < groups.size() ? "," : "\n");
     printf("tok: %d decode cases\n", n_decode);
@@ -114,5 +154,6 @@ int main(int argc, char ** argv) {
     printf("tok: %d texts hold code points newer than Unicode 14.0, where the tokenizers version that wrote the goldens gives other ids than the release's\n", n_drift);
     printf("tok: %d texts and %d id sequences hold one of the 14 added tokens HF does not mark special but the GGUF types control: without special tokens they follow the GGUF\n",
            n_plain_gguf, n_skip_gguf);
+    printf("tok: unlimited-ocr-2: %d encode cases (%d differ without special tokens), %d decode cases\n", n_encode2, n_plain2, n_decode2);
     return test_result("tok");
 }

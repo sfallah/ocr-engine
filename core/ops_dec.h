@@ -80,6 +80,42 @@ void op_dec_routed_in(dec_ops * o, gbuf xg, gweight up_e, gweight gate_e, gbuf u
 void op_dec_routed_out(dec_ops * o, gbuf a, gweight down_e, gbuf down, uint32_t n);
 void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint32_t n);
 
+// ---- routed attention (DASH, Unlimited-OCR-2). Blocks of DASH_BLOCK positions; a query at position i attends to the
+// window (i - DASH_WINDOW, i] and to at most DASH_KEEP remote blocks b <= i / DASH_BLOCK - DASH_LOCAL that the router
+// picks. The cache holds position p in row p.
+
+const uint32_t DASH_BLOCK = 32, DASH_LOCAL = 4, DASH_WINDOW = DASH_BLOCK * DASH_LOCAL, DASH_TOP_M = 16, DASH_KEEP = 12, DASH_DIM = 128;
+
+// the remote blocks a query keeps, ascending, with their bias: what op_dec_dash_route writes, op_dec_dash_attn reads
+struct dash_sel {
+    uint32_t n;
+    uint32_t blk[DASH_KEEP];
+    float    bias[DASH_KEEP];
+    uint32_t pad[7];
+};
+
+// In place over rows of DASH_DIM, a the router's queries, b its keys: rmsnorm with gamma ga, gb (eps), then rotated
+// as one head with the rows of tab of positions pos0..
+void op_dec_dash_qk(dec_ops * o, gbuf a, gweight ga, gbuf b, gweight gb, gbuf tab, uint32_t n, uint32_t pos0, float eps);
+
+// kbar[blk] for the n_blk blocks from first on: the block's keys (rows of keys) weighted by the softmax over the
+// block of key . head / sqrt(DASH_DIM). n_blk may be 0.
+void op_dec_dash_summary(dec_ops * o, gbuf keys, gweight head, gbuf kbar, uint32_t first, uint32_t n_blk);
+
+// Per query t (position pos0 + t, router query iq[t]): z = iq . kbar[b] / sqrt(DASH_DIM) for its remote blocks;
+// candidates are the remote blocks that hold an image position of the query's page qpage[t] (pages: [n_pages][2]
+// int, the first and last page of a block's image positions, -1 for none, blocks past n_pages hold none), every
+// remote block if qpage[t] < 0 or none of them is one; the DASH_TOP_M best candidates by z * idx_scale, ties to the
+// lower block, entmax-1.5 over them, the first DASH_KEEP kept with bias (log(max(p, floor)) - their mean) * inv_sigma.
+// sel[n] dash_sel; z none or [n][n_blocks] f32, written for the remote blocks of each query (tests).
+void op_dec_dash_route(dec_ops * o, gbuf iq, gbuf kbar, gbuf pages, gbuf qpage, gbuf sel, gbuf z, uint32_t n, uint32_t pos0, uint32_t n_pages,
+                       uint32_t n_blocks, float idx_scale, float floor, float inv_sigma);
+
+// y[n] from the rotated queries q[n] at positions pos0.. over the keys of sel: the kept blocks (each before the
+// window), then the window, ascending; score = q . k / sqrt(head_dim) + the block's bias, 0 in the window.
+// kv16: k and v are the f16 cache.
+void op_dec_dash_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n, uint32_t pos0, bool kv16);
+
 // id[0] = the index of the largest of logits[n] that is not in ban (n_banned sorted ids), ties to the lower index;
 // 0xffffffff if all are banned
 void op_dec_argmax(dec_ops * o, gbuf logits, gbuf ban, uint32_t n_banned, gbuf id, uint32_t n);

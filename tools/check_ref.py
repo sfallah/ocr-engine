@@ -17,6 +17,13 @@ the stages of its first tiles only is checked on those, and every tile through t
 unl-test1 (1645 positions) takes 1 to 1.5 minutes and 6 GB, unl-tables (30 tiles, 5286 positions) 4.5 to 6 minutes
 and 8 GB, on 16 cores.
 
+An Unlimited-OCR-2 case (uocr2-*, from tools/dump_uocr2_goldens.py) is checked on its decoder over the teacher-forced
+pass (prompt + generated ids): page metadata and candidates exactly, every stage of the detail layers and every layer
+output from HF's input with HF's routing, the reference's own kept blocks against HF's (ROUTE_TIE), then a chained run
+from lm_inputs_embeds to the logits with its own routing; table in goldens/ref/check-<case>.txt. 24 s (test1) to
+about a minute (tables, 3446 positions). Its --sensitivity covers the routed attention; run it on a case with
+several pages (uocr2-doc3): on one page the page angle's mod 2 never applies.
+
 --sensitivity breaks one convention at a time and reports how far the affected stages move
 (goldens/ref/sensitivity.txt, sensitivity-<case>.txt for a tiled case: the conventions of the tile path; for a
 case of a model with a window: the window rule); exit status 1 if a broken convention stays within TOL everywhere.
@@ -72,6 +79,11 @@ CHAIN_TOL = 3e-5
 # sharp scores in that layer): with the angles rounded as HF rounds them the stage is at the level of the others, and
 # it is not counted then. The mildest broken convention of the tower (--sensitivity) is far above TOL.
 SMALL_MARGIN = 0.05
+# Unlimited-OCR-2 (dumps uocr2-*, made by tools/dump_uocr2_goldens.py): the decoder's routed attention. A query keeps
+# the K best of its candidate blocks by the scaled block score x; where the K-th and the (K+1)-th x of the reference
+# are closer than ROUTE_TIE, fp32 rounding in HF decides which block is kept, and a different pick there is listed,
+# not failed. The x error of a correct implementation is about |x| * 1e-6 (x up to ~100).
+ROUTE_TIE = 1e-3
 # The decoder routes every position to its 6 best experts of 64. Where the 6th and 7th router probability differ
 # by less than this, fp32 rounding picks, and a layer output that differs from HF only by such picks is not an error.
 TIE = 1e-6
@@ -79,6 +91,7 @@ TIE = 1e-6
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (mmproj, language model) under --model-dir by the model a dump was made with (manifest); else the files of ref_model
 FILES = {'baidu/Unlimited-OCR': ('baidu/mmproj-unlimited-ocr-bf16.gguf', 'baidu/unlimited-ocr-bf16.gguf'),
+         'baidu/Unlimited-OCR-2': ('baidu/mmproj-unlimited-ocr-2-bf16.gguf', 'baidu/unlimited-ocr-2-bf16.gguf'),
          'deepseek-ai/DeepSeek-OCR-2': ('deepseek-ai/mmproj-deepseek-ocr-2-bf16.gguf', 'deepseek-ai/deepseek-ocr-2-bf16.gguf')}
 
 
@@ -400,6 +413,174 @@ def check(hf, V, L, tol, e2e, out_dir):
     lines += notes + [f'{time.time() - t0:.0f} s']
     report(lines, out_dir, 'check.txt')
     return not bad and stage_argmax == n_gen and e2e_argmax in (None, n_gen)
+
+
+def route_matrix(topi, bias, valid, nblk):
+    """kept blocks [n, K] -> selected [n, nblk] bool and bias [n, nblk] (NaN where not selected)"""
+    n = topi.shape[0]
+    sel, b = np.zeros((n, nblk), dtype=bool), np.full((n, nblk), np.nan)
+    r, c = np.nonzero(valid)
+    sel[r, topi[r, c]] = True
+    b[r, topi[r, c]] = bias[r, c]
+    return sel, b
+
+
+def route_compare(own, gold, K):
+    """the reference's selection (topi, bias, valid, x) against HF's (topi, bias, valid) of one layer ->
+    (rows whose kept set differs, of them the rows not at a tie, max abs bias error on the rows with equal sets)"""
+    nblk = max(own[3].shape[1], int(gold[0].max()) + 1)
+    s1, b1 = route_matrix(*own[:3], nblk)
+    s2, b2 = route_matrix(gold[0].astype(np.int64), gold[1], gold[2].astype(bool), nblk)
+    diff = np.nonzero((s1 != s2).any(-1))[0]
+    x = np.where(own[3] > R.DASH_NEG / 2, own[3], -np.inf)
+    xs = -np.sort(-x, axis=-1)
+    gap = xs[:, K - 1] - xs[:, K] if nblk > K else np.full(len(x), np.inf)
+    hard = [int(r) for r in diff if not gap[r] < ROUTE_TIE]
+    same = np.setdiff1d(np.arange(len(x)), diff)
+    db = np.abs(np.nan_to_num(b1[same]) - np.nan_to_num(b2[same]))
+    return diff, hard, float(db.max()) if db.size else 0.0, gap
+
+
+def check_dash(case, hf, L, tol, e2e, out_dir):
+    """Unlimited-OCR-2 decoder over the teacher-forced pass of the dump (prompt + generated ids)"""
+    t0 = time.time()
+    prompt, gen = hf('prompt_token_ids'), hf('generated_token_ids')
+    n_prompt, n_gen = len(prompt), len(gen)
+    ids = np.concatenate([prompt, gen])
+    img = np.concatenate([hf('images_seq_mask').astype(bool), np.zeros(n_gen, dtype=bool)])
+    n = len(ids)
+    assert hf.shape('lm_inputs_embeds')[0] == n, 'the teacher-forced pass covers the prompt and every generated id'
+    ctx = R.DashContext(ids, img, L)
+    P, K, n_lm = ctx.P, ctx.P['top_k'], R.lm_n_layers(L)
+    rows, bad, notes = [], [], []
+
+    def row(name, ref, want, e2e_ref=None):
+        r, m = err(ref, want)
+        er = err(e2e_ref, want) if e2e_ref is not None else (None, None)
+        rows.append([name, 'x'.join(map(str, want.shape)), r, m, er[0], er[1]])
+        print(f'  [{time.time() - t0:6.1f}s] {name:30s} rel L2 {r:.3e}  max abs {m:.3e}', flush=True)
+
+    def exact(name, ref, want):
+        ok = np.array_equal(np.asarray(ref), np.asarray(want))
+        notes.append(f'{name}: {"equal" if ok else "DIFFERS"}')
+        if not ok:
+            bad.append(name)
+
+    print(f'{case}: {n_prompt} prompt + {n_gen} generated positions, {-(-n // P["block_size"])} blocks')
+    pg = ctx.pages
+    exact('coords_tok (formula)', pg['tok'], hf('coords_tok'))
+    exact('coords_page (formula)', pg['page'], hf('coords_page'))
+    exact('pf_cnt', pg['pf_cnt'], hf('pf_cnt'))
+    exact('image_token_mask', img, hf('image_token_mask'))
+    exact('image_page_ids', pg['image_page'], hf('image_page_ids'))
+    exact('query_page_ids', pg['query_page'], hf('query_page_ids'))
+    exact('prefill_block_cand', ctx.cand, hf('prefill_block_cand'))
+    tok, page = [int(pg['tok'][n_prompt - 1])], [int(pg['page'][n_prompt - 1])]
+    for t in gen:       # position n_prompt + j holds gen[j]
+        a, b = R.dash_step(tok[-1], page[-1], int(t), pg['pf_cnt'], pg['n_pg'], P['page_token_id'])
+        tok.append(a)
+        page.append(b)
+    exact('step coords (decode state machine)', np.concatenate([pg['tok'][:n_prompt], tok[1:]]), hf('step_tok'))
+    exact('step pages (decode state machine)', np.concatenate([pg['page'][:n_prompt], page[1:]]), hf('step_page'))
+    row('rope_cos', np.concatenate([ctx.cos, ctx.cos], -1), hf('rope_cos'))
+    row('rope_sin', np.concatenate([ctx.sin, ctx.sin], -1), hf('rope_sin'))
+
+    gold = {i: tuple(hf(f'route_{i:02d}_{x}') for x in ('topi', 'bias', 'valid')) for i in range(n_lm)}
+    detail = [i for i in range(n_lm) if hf.has(f'lm_layer_{i:02d}_attn_in')]
+    print('per stage, detail layers (HF input, HF routing)')
+    for i in detail:
+        p = f'lm_layer_{i:02d}_'
+        ctx.route, ctx.trace = {i: gold[i]}, {}
+        R.dash_attn(hf(p + 'attn_in'), L, i, ctx)
+        tr = ctx.trace
+        for name in ('q_rot', 'k_rot', 'v', 'idx_q', 'idx_k', 'attn_core_out', 'attn_out'):
+            row(p + name, tr[p + name], hf(p + name))
+        want = hf(p + 'block_scores')
+        remote = want > -1e8
+        exact(p + 'remote blocks', ~np.isnan(tr[p + 'block_scores']), remote)
+        row(p + 'block_scores (remote)', np.where(remote, np.nan_to_num(tr[p + 'block_scores']), 0), np.where(remote, want, 0))
+        exact(p + 'cand', ctx.cand, hf(p + 'cand').astype(bool))
+
+    print('per stage, every layer (HF input, HF routing for the attention, own expert picks)')
+    route_lines, hard_all = [], []
+    for i in range(n_lm):
+        p = f'lm_layer_{i:02d}_'
+        x = hf('lm_inputs_embeds') if i == 0 else hf(f'lm_layer_{i - 1:02d}_out')
+        ctx.route, ctx.trace = {i: gold[i]}, None
+        h = x + R.dash_attn(R.lm_attn_norm(x, L, i), L, i, ctx)
+        xn = R.lm_ffn_norm(h, L, i)
+        if R.lm_is_dense(L, i):
+            out = h + R.lm_ffn_dense(xn, L, i)
+        else:
+            _, probs, eids, w = R.lm_moe_route(xn, L, i)
+            if hf.has(p + 'gate_scores'):
+                row(p + 'gate_scores', probs, hf(p + 'gate_scores'))
+            out = h + R.lm_moe_routed(xn, L, i, eids, w) + R.lm_moe_shared(xn, L, i)
+        row(p + 'out', out, hf(p + 'out'))
+        diff, hard, db, gap = route_compare(ctx.routes[i], gold[i], K)
+        hard_all += [(i, r) for r in hard]
+        route_lines.append(f'  layer {i:2d}: kept sets differ at {len(diff)} of {n} positions ({len(hard)} not at a tie), '
+                           + (f'smallest K/K+1 gap {gap[np.isfinite(gap)].min():.2e}, ' if np.isfinite(gap).any() else 'never more than K candidates, ')
+                           + f'bias max abs error {db:.2e}' + (f', first {diff[:6].tolist()}' if len(diff) else ''))
+        print(route_lines[-1], flush=True)
+    row('lm_norm_out', R.lm_final_norm(hf(f'lm_layer_{n_lm - 1:02d}_out'), L), hf('lm_norm_out'))
+    nl = hf.shape('logits_teacher_forced')[0]
+    row('logits_teacher_forced', R.lm_head(hf('lm_norm_out')[n_prompt - 1:][:nl], L), hf.raw('logits_teacher_forced'))
+    hf_arg, hf_gap = hf('teacher_forced_argmax').astype(np.int64), hf('teacher_forced_margin')
+    arg, _ = top2(hf('lm_norm_out')[n_prompt - 1:], L)
+    st_miss = np.nonzero(arg != hf_arg)[0]
+    notes.append(f'per stage argmax equal to HF\'s teacher-forced argmax: {len(arg) - len(st_miss)}/{len(arg)}'
+                 + (f', differs at {st_miss[:8].tolist()} (HF margin {hf_gap[st_miss[:8]].round(4).tolist()})' if len(st_miss) else ''))
+    if any(hf_gap[st_miss] >= SMALL_MARGIN):
+        bad.append('per-stage argmax')
+    gen_eos = np.concatenate([gen, [int(L.kv('tokenizer.ggml.eos_token_id'))]])
+    notes.append(f'HF teacher-forced argmax equal to the generated ids + EOS: {int((hf_arg == gen_eos).sum())}/{len(gen_eos)} '
+                 '(a guard that changed the output makes them differ)')
+
+    e2e_lines = []
+    if e2e:
+        print('chained (lm_inputs_embeds -> logits, own routing and expert picks everywhere)')
+        ctx.route, ctx.trace = {}, {}
+        tr = ctx.trace
+        hidden = R.decode(hf('lm_inputs_embeds'), L, tr, ctx=ctx)
+        names = {r_[0]: k for k, r_ in enumerate(rows)}
+        for i in range(n_lm):
+            name = f'lm_layer_{i:02d}_out'
+            rows[names[name]][4:] = err(tr[name], hf(name))
+            diff, hard, db, _ = route_compare(ctx.routes[i], gold[i], K)
+            e2e_lines.append(f'  layer {i:2d}: kept sets differ at {len(diff)} positions ({len(hard)} not at a tie), '
+                             f'bias max abs error on equal sets {db:.2e}')
+        rows[names['lm_norm_out']][4:] = err(hidden, hf('lm_norm_out'))
+        e_arg, e_gap = top2(hidden[n_prompt - 1:], L)
+        rows[names['logits_teacher_forced']][4:] = err(R.lm_head(hidden[n_prompt - 1:][:nl], L), hf.raw('logits_teacher_forced'))
+        miss = np.nonzero(e_arg != hf_arg)[0]
+        notes.append(f'chained argmax equal to HF\'s teacher-forced argmax: {len(e_arg) - len(miss)}/{len(e_arg)}'
+                     + (f', differs at {miss[:8].tolist()} (HF margin {hf_gap[miss[:8]].round(4).tolist()})' if len(miss) else '')
+                     + f'; smallest own top-1 minus top-2 {float(e_gap.min()):.4f}')
+        if any(hf_gap[miss] >= SMALL_MARGIN):
+            bad.append('chained argmax')
+
+    fmt = lambda v: '         -' if v is None else f'{v:10.3e}'
+    lines = [f'reference (float64 numpy, GGUF weights) against the HF fp32 dumps of {case} (dense attention path)',
+             f'language model {os.path.basename(L.path)}', '',
+             f'{"stage":36s} {"shape":>16s}   {"per-stage":^21s}   {"chained":^21s}',
+             f'{"":36s} {"":>16s}   {"rel L2":>10s} {"max abs":>10s}   {"rel L2":>10s} {"max abs":>10s}']
+    for name, shape, r, m, er, em in rows:
+        lines.append(f'{name:36s} {shape:>16s}   {fmt(r)} {fmt(m)}   {fmt(er)} {fmt(em)}' + ('   > tol' if r > tol else ''))
+    over = [x[0] for x in rows if x[2] > tol]
+    worst = max(rows, key=lambda x: x[2])
+    lines += ['', f'per-stage tolerance (rel L2) {tol:.1e}; worst stage {worst[0]} at {worst[2]:.3e}; '
+              f'over tolerance: {", ".join(over) or "none"}',
+              f'routing per stage (own selection from the HF layer input against HF\'s; tie: K/K+1 gap under {ROUTE_TIE:g}):']
+    lines += route_lines
+    if e2e_lines:
+        lines += ['routing chained:'] + e2e_lines
+    lines += notes + [f'{time.time() - t0:.0f} s']
+    if hard_all:
+        bad.append(f'routing differs away from a tie at {len(hard_all)} positions, first {hard_all[:6]}')
+    lines.append('FAILED: ' + '; '.join(bad + over) if bad or over else 'PASSED')
+    report(lines, out_dir, f'check-{case}.txt')
+    return not bad and not over
 
 
 def top2(h, L, chunk=512):
@@ -804,6 +985,95 @@ def sensitivity(hf, V, L, tol, out_dir):
     return not missed
 
 
+def sensitivity_dash(case, hf, L, tol, out_dir):
+    """Unlimited-OCR-2: one convention of the routed attention broken at a time -> per-stage error of the detail
+    layers with the reference's own routing, and the positions whose kept blocks change"""
+    prompt, gen = hf('prompt_token_ids'), hf('generated_token_ids')
+    ids = np.concatenate([prompt, gen])
+    img = np.concatenate([hf('images_seq_mask').astype(bool), np.zeros(len(gen), dtype=bool)])
+    detail = [i for i in range(R.lm_n_layers(L)) if hf.has(f'lm_layer_{i:02d}_attn_in')]
+    o = {k: getattr(R, k) for k in ('dash_params', 'dash_gnorm', 'dash_rope_table', 'dash_page_cand', 'dash_mask',
+                                    'entmax15', 'dash_router_qk', 'dash_block_scores')}
+
+    def params(**kw):
+        def f(L_):
+            P = o['dash_params'](L_)
+            for k, v in kw.items():
+                P[k] = v(P) if callable(v) else v
+            P['window'] = P['block_size'] * P['local_blocks']
+            return P
+        return f
+
+    def rope_page_unwrapped(tok, page, P):
+        return o['dash_rope_table'](tok, page, dict(P, page_mod=1 << 30))
+
+    def softmax_prior(x):
+        return R.softmax(x)
+
+    def router_unrotated(xn, L_, i, cos, sin, P):
+        return o['dash_router_qk'](xn, L_, i, np.ones_like(cos), np.zeros_like(sin), P)
+
+    class NoHead:          # head_cls = 0: the summary is the plain mean of the block's keys
+        def __init__(self, L_):
+            self.L_ = L_
+
+        def __getattr__(self, a):
+            return getattr(self.L_, a)
+
+        def __call__(self, name, idx=None):
+            w = self.L_(name, idx)
+            return np.zeros_like(w) if name.endswith('dash_head.weight') else w
+
+    def scores_mean_pooled(iq, ik, L_, i, qpos, P):
+        return o['dash_block_scores'](iq, ik, NoHead(L_), i, qpos, P)
+
+    cases = [
+        ('router norm scale w instead of 1 + w', dict(dash_gnorm=lambda x, w, eps: o['dash_gnorm'](x, w - 1.0, eps))),
+        ('page angle without mod 2', dict(dash_rope_table=rope_page_unwrapped)),
+        ('token frequencies 1/10000^(2j/128) (truncate)',
+         dict(dash_params=params(inv_tok=lambda P: (np.float32(1) / np.float32(10000) ** (
+             np.arange(63, dtype=np.float32) * np.float32(2) / np.float32(128))).astype(np.float32)))),
+        ('router vectors not rotated', dict(dash_router_qk=router_unrotated)),
+        ('block summary = mean of the keys (no head_cls)', dict(dash_block_scores=scores_mean_pooled)),
+        ('score scale 128 (no 1/sqrt(d))', dict(dash_params=params(scale=lambda P: P['scale'] * math.sqrt(P['index_dim'])))),
+        ('code default scale 2.0', dict(dash_params=params(scale=lambda P: np.full_like(P['scale'], 2.0)))),
+        ('code default floor 1e-2', dict(dash_params=params(floor=lambda P: np.full_like(P['floor'], 1e-2)))),
+        ('softmax prior in place of entmax-1.5', dict(entmax15=softmax_prior)),
+        ('kept blocks without their bias', dict(dash_mask=lambda t, b, v, n, P: o['dash_mask'](t, b * 0.0, v, n, P))),
+        ('no page gating of the candidates', dict(dash_page_cand=lambda ip, qp, n, P: np.ones((n, -(-n // P['block_size'])), dtype=bool))),
+        ('code default local blocks 1 (window 32)', dict(dash_params=params(local_blocks=1))),
+        ('code default block size 128', dict(dash_params=params(block_size=128))),
+        ('keep K = 16 (top M) blocks', dict(dash_params=params(top_k=16))),
+    ]
+    lines = [f'{case}: per-stage rel L2 of the detail layers {detail} with one convention broken; the routing is the '
+             'reference\'s own (as shipped: see check-' + case + '.txt)', '']
+    missed = []
+    for label, patch in cases:
+        with patched(**patch):
+            ctx = R.DashContext(ids, img, L)
+            errs, moved = {}, 0
+            for i in detail:
+                pfx = f'lm_layer_{i:02d}_'
+                ctx.route, ctx.trace = {}, {}
+                R.dash_attn(hf(pfx + 'attn_in'), L, i, ctx)
+                for name in ('idx_q', 'attn_out'):
+                    errs[pfx + name] = err(ctx.trace[pfx + name], hf(pfx + name))[0]
+                gold = tuple(hf(f'route_{i:02d}_{x}') for x in ('topi', 'bias', 'valid'))
+                moved += len(route_compare(ctx.routes[i], gold, min(ctx.P['top_k'], 12))[0])
+        worst = max(errs, key=errs.get)
+        caught = errs[worst] > tol or moved > 0
+        if not caught:
+            missed.append(label)
+        lines.append(f'{label:48s} worst {worst} {errs[worst]:.2e}, attn_out ' +
+                     ' '.join(f'{errs[f"lm_layer_{i:02d}_attn_out"]:.1e}' for i in detail) +
+                     f', kept sets moved at {moved} (layer, position)' + ('' if caught else '   MISSED'))
+        print(lines[-1], flush=True)
+    lines += ['', f'tolerance {tol:.1e}; broken conventions that stay within it with the kept blocks unchanged: '
+              f'{", ".join(missed) or "none"}']
+    report(lines, out_dir, f'sensitivity-{case}.txt')
+    return not missed
+
+
 def sensitivity_qwen(case, hf, V, tol, out_dir):
     """the conventions of the Qwen2 tower of DeepSeek-OCR-2, one broken at a time -> per-stage error of the stages it touches"""
     S = qwen_stages(hf, V)
@@ -1080,6 +1350,10 @@ def main():
             files = FILES.get(json.load(f)['case'].get('model'), ())
     V, L = R.load(args.model_dir, *files)
     out_dir = os.path.join(args.goldens, 'ref')
+    if R.is_dash(L):
+        if args.sensitivity:
+            return 0 if sensitivity_dash(args.case, hf, L, args.tol, out_dir) else 1
+        return 0 if check_dash(args.case, hf, L, args.tol, not args.no_e2e, out_dir) else 1
     if R.lm_window(L):
         if args.sensitivity:
             return 0 if sensitivity_window(args.case, hf, V, L, args.tol, out_dir) else 1

@@ -381,7 +381,7 @@ void normalize(const image_u8 & src, int x0, int y0, int w, int h, float * dst) 
 
 } // namespace
 
-bool image_load(const std::string & path, image_u8 & img, std::string & err) {
+bool image_load(const std::string & path, image_u8 & img, std::string & err, bool orient) {
     std::vector<uint8_t> data;
     if (!read_file(path, data)) { err = "cannot read " + path; return false; }
     const bool png = data.size() >= 8 && memcmp(data.data(), "\x89PNG\r\n\x1a\n", 8) == 0;
@@ -392,7 +392,7 @@ bool image_load(const std::string & path, image_u8 & img, std::string & err) {
         err = path + ": " + why;
         return false;
     }
-    apply_orientation(out, find_orientation(data, png));
+    if (orient) apply_orientation(out, find_orientation(data, png));
     img = std::move(out);
     return true;
 }

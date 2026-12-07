@@ -3,6 +3,8 @@
 // One thing the GGUF cannot say: it types all 830 added tokens control, while HF marks 14 of them (fim, tool and the
 // fullwidth-bar User / Assistant tokens) as not special, so HF still splits them with split_special_tokens and keeps
 // them with skip_special_tokens. Here they go with the other control tokens.
+// User-defined tokens (type 4: the <PAGE> <BLOCK> <FORK> <CHILD> of Unlimited-OCR-2) are HF added tokens that are not
+// special: encode cuts them out of the text also without parse_special, decode keeps them also without render_special.
 #pragma once
 
 #include "gguf.h"
@@ -19,7 +21,7 @@ public:
 
     // HF encode(text, add_special_tokens = add_bos). With parse_special the control tokens written out in the text
     // (<image>, <|grounding|>, ...) become their ids, as HF does by default; without it they are plain text
-    // (split_special_tokens). Bytes that are not UTF-8 are read as U+FFFD.
+    // (split_special_tokens), and only user-defined tokens become ids. Bytes that are not UTF-8 are read as U+FFFD.
     std::vector<int32_t> encode(std::string_view text, bool add_bos, bool parse_special) const;
 
     // HF decode(ids), which keeps control tokens as the release does; render_special = false is skip_special_tokens.
@@ -39,7 +41,7 @@ public:
 private:
     struct merge { int32_t rank, id; };
 
-    int32_t control_at(std::string_view s) const;
+    int32_t control_at(std::string_view s, bool users_only) const;
     void    encode_plain(std::string_view text, std::vector<int32_t> & out) const;
     void    bpe(std::string_view word, std::vector<int32_t> & out) const;
 
@@ -48,7 +50,8 @@ private:
     std::vector<uint8_t>  type_;
     std::unordered_map<std::string_view, int32_t> ids_, control_;   // views into text_
     std::vector<size_t>   control_lens_;                            // distinct lengths, longest first
-    bool                  control_lead_[256] = {};                  // bytes a control token starts with
+    bool                  control_lead_[256] = {};                  // bytes a control or user-defined token starts with
+    bool                  user_lead_[256] = {};                     // bytes a user-defined token starts with
     std::unordered_map<uint64_t, merge> merges_;                    // key: left id << 32 | right id
     int32_t byte_id_[256];
     int32_t bos_ = -1, eos_ = -1, pad_ = -1;

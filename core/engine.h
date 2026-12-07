@@ -1,9 +1,11 @@
-// One page through the whole model: image in, text out. Views of 1024 pixels and of the model's tile size are set
+// One page through the whole model: image in, text out. Unlimited-OCR-2 reads several pages as one document.
+// Views of 1024 pixels and of the model's tile size are set
 // up (640, in DeepSeek-OCR-2 768), which covers the release's default tiled mode and its Base mode.
 #pragma once
 
 #include "guard.h"
 #include "image.h"
+#include "plan.h"
 
 #include <cstdint>
 #include <string>
@@ -18,10 +20,15 @@ struct ocr_params {
     image_mode  mode;
     int         max_new_tokens = INT32_MAX;   // beyond the model's own limit on the sequence (dec_n_max)
     ngram_guard guard;   // over prompt + output; off unless set
+    // Unlimited-OCR-2: the guard sees the output only; its window for several pages, 0 for guard.window
+    int         guard_window_pages = 0;
+    page_mode   pages = PAGES_AUTO;      // tiles for one page, one view a page for several, as the release's crop_mode None
+    bool        page_guard = true;       // as many <PAGE> in the output as in the prompt
+    int         max_page_tokens = 0;     // of the page guard: a page longer than this ends, 0 = no limit
 };
 
 struct ocr_result {
-    std::string          text;   // decoded as the release does: special tokens kept, end marker cut, stripped
+    std::string          text;   // decoded as the release does: special tokens kept, end marker cut, stripped (Unlimited-OCR-2: not stripped)
     std::vector<int32_t> ids;    // generated tokens, the end token included if it was reached
     int    n_prompt = 0;
     bool   hit_limit = false;
@@ -41,8 +48,16 @@ void     engine_close(engine * e);
 // DeepSeek-OCR-2: the same, with tiles of 768.
 // Unlimited-OCR: "document parsing.", n-grams of 35 within the last 128 ids, prompt and output together up to
 // context_length (32768), the HF max_length.
+// Unlimited-OCR-2: "Multi page parsing." after a "<PAGE><image>" a page, n-grams of 35 within the last 128 generated
+// ids (1024 for several pages), the page guard with 20000 tokens a page, up to the context (n_ctx, 32768 by default
+// of the model's 131072).
 ocr_params engine_defaults(const engine * e);
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err);
+// The pages of one document; only Unlimited-OCR-2 takes more than one.
+bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err);
+
+// whether the model's release turns an image by its EXIF orientation (image_load's orient); Unlimited-OCR-2 does not
+bool engine_orient(const engine * e);
 
 } // namespace eng

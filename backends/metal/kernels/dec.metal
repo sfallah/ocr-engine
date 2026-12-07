@@ -645,3 +645,210 @@ kernel void argmax_final(constant ArgmaxArgs & a [[buffer(0)]], device const flo
     const uint mi = simd_min(bv == mv ? bi : 0xffffffffu);
     if (ti == 0) ID[0] = mi;
 }
+
+// ---- routed attention (DASH, Unlimited-OCR-2): blocks of 32 positions, router vectors of 128 values, a window of
+// 128 positions, at most 12 kept remote blocks. Prefill and decode run these same kernels, query by query.
+//
+// The sums, for a query and a head over the keys of its list (the kept blocks ascending, then the window):
+//   score of a key = scale * (q . k) + the bias of its block, the dot product one fused multiply-add chain in order
+//   32 chains      chain l holds the keys l, l + 32, l + 64, ... of the list in order, from zero; the chains add
+//                  up pairwise as in the other attention kernels
+//   mix            = (weight * value in the chains) / (the weights in the chains), weight = exp(score - largest)
+// A block summary: lane t the key 32 b + t, its weight softmax over the lanes (sum pairwise), the summary per value
+// one fused multiply-add chain over t in order. A router score: one chain over the 128 values in order.
+
+constant float DASH_INV_SQRT_D = 0.08838834764831845f;   // 1 / sqrt(128), as the reference's float32
+
+static inline float dot128(device const float4 * a, device const float4 * b) {
+    float p = 0;
+    for (uint i = 0; i < 32; ++i) {
+        const float4 x = a[i], y = b[i];
+        p = fma(x.x, y.x, p);
+        p = fma(x.y, y.y, p);
+        p = fma(x.z, y.z, p);
+        p = fma(x.w, y.w, p);
+    }
+    return p;
+}
+
+struct DashSumArgs { uint first; uint n_blk; };
+
+// KBAR[b] for the blocks first..; one simdgroup per block, lane l writes values 4 l .. 4 l + 3
+kernel void dash_summary(constant DashSumArgs & a [[buffer(0)]], device const float4 * K [[buffer(1)]], device const float4 * HEAD [[buffer(2)]],
+                         device float4 * KBAR [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
+    if (tg.x >= a.n_blk) return;
+    const uint b = a.first + tg.x;
+    const float s = dot128(K + (ulong) (b * 32 + ti) * 32, HEAD) * DASH_INV_SQRT_D;
+    const float e = exp(s - simd_max(s));
+    const float w = e / pairwise(e);
+    float4 acc = 0;
+    for (ushort t = 0; t < 32; ++t) acc = fma(float4(simd_shuffle(w, t)), K[(ulong) (b * 32 + t) * 32 + ti], acc);
+    KBAR[(ulong) b * 32 + ti] = acc;
+}
+
+struct DashRouteArgs { uint pos0; uint n_pages; uint n_blocks; float idx_scale; float floor; float inv_sigma; uint z; };
+
+// SEL[t] (dash_sel: n, blk[12], bias[12] as words) of query t; one simdgroup per query, lane l the remote blocks
+// l, l + 32, ...; the scaled scores wait in threadgroup memory (4096 blocks at most)
+kernel void dash_route(constant DashRouteArgs & a [[buffer(0)]], device const float4 * IQ [[buffer(1)]], device const float4 * KBAR [[buffer(2)]],
+                       device const int2 * PAGES [[buffer(3)]], device const int * QP [[buffer(4)]], device uint * SEL [[buffer(5)]],
+                       device float * Z [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
+    threadgroup float xs[4096];
+    threadgroup uchar cs[4096];
+    const uint t = tg.x, qb = (a.pos0 + t) / 32, n_rem = qb >= 4 ? qb - 3 : 0;
+    device uint * sel = SEL + (ulong) t * 32;
+    if (n_rem == 0) {
+        if (ti == 0) sel[0] = 0;
+        return;
+    }
+    const int qp = QP[t];
+    device const float4 * q = IQ + (ulong) t * 32;
+    uint n_cand = 0;
+    for (uint b = ti; b < n_rem; b += 32) {
+        const float z = dot128(q, KBAR + (ulong) b * 32) * DASH_INV_SQRT_D;
+        if (a.z) Z[(ulong) t * a.n_blocks + b] = z;
+        const int2 pg = b < a.n_pages ? PAGES[b] : int2(-1, -1);
+        const bool c = qp >= 0 && pg.x >= 0 && pg.x <= qp && qp <= pg.y;
+        xs[b] = z * a.idx_scale;
+        cs[b] = c;
+        n_cand += c;
+    }
+    n_cand = simd_sum(n_cand);
+    if (n_cand == 0) n_cand = n_rem;   // no candidate: every remote block is one
+    else for (uint b = ti; b < n_rem; b += 32) if (!cs[b]) xs[b] = -INFINITY;
+    const uint m = min(n_cand, 16u), keep = min(m, 12u);
+    float xv[16];
+    uint xi[16];
+    for (uint r = 0; r < m; ++r) {   // the best left, ties to the lower block
+        float best = -INFINITY;
+        uint bi = 0xffffffffu;
+        for (uint b = ti; b < n_rem; b += 32) if (xs[b] > best) { best = xs[b]; bi = b; }
+        const float bv = simd_max(best);
+        const uint pick = simd_min(best == bv ? bi : 0xffffffffu);
+        if (pick % 32 == ti) xs[pick] = -INFINITY;
+        xv[r] = bv;
+        xi[r] = pick;
+    }
+    // entmax-1.5 over the m sorted values, in the reference's order
+    float x[16], tau[16], s1 = 0, s2 = 0;
+    uint support = 0;
+    for (uint r = 0; r < m; ++r) {
+        x[r] = (xv[r] - xv[0]) / 2;
+        s1 += x[r];
+        s2 += x[r] * x[r];
+        const float rho = r + 1, mean = s1 / rho, msq = s2 / rho, ss = rho * (msq - mean * mean);
+        tau[r] = mean - sqrt(max((1 - ss) / rho, 0.0f));
+        support += tau[r] <= x[r];
+    }
+    const float ts = tau[max(support, 1u) - 1];
+    float lp[12], mu = 0;
+    for (uint r = 0; r < keep; ++r) {
+        const float p = max(x[r] - ts, 0.0f);
+        lp[r] = log(max(p * p, a.floor));
+        mu += lp[r];
+    }
+    mu /= keep;
+    if (ti != 0) return;
+    // ascending by block
+    for (uint r = 1; r < keep; ++r) {
+        const uint bk = xi[r];
+        const float lk = lp[r];
+        uint j = r;
+        for (; j > 0 && xi[j - 1] > bk; --j) { xi[j] = xi[j - 1]; lp[j] = lp[j - 1]; }
+        xi[j] = bk;
+        lp[j] = lk;
+    }
+    sel[0] = keep;
+    for (uint r = 0; r < keep; ++r) {
+        sel[1 + r] = xi[r];
+        sel[13 + r] = as_type<uint>((lp[r] - mu) * a.inv_sigma);
+    }
+}
+
+struct DashAttnArgs { uint n_embd; uint n_head; uint pos0; uint q0; float scale; };
+
+// the start of the window of the query at pos, and the number of keys in its list
+static inline uint dash_window(uint pos) { return pos >= 127 ? pos - 127 : 0; }
+
+static inline uint dash_n_keys(device const uint * sel, uint pos) {
+    const uint ws = dash_window(pos);
+    uint n = pos - ws + 1;
+    for (uint k = 0; k < sel[0]; ++k) n += min(32u, ws - sel[1 + k] * 32);
+    return n;
+}
+
+// key m of the list of the query at pos: its position and bias
+static inline uint dash_key(device const uint * sel, uint pos, uint m, thread float & bias) {
+    const uint ws = dash_window(pos);
+    for (uint k = 0; k < sel[0]; ++k) {
+        const uint first = sel[1 + k] * 32, cnt = min(32u, ws - first);
+        if (m < cnt) {
+            bias = as_type<float>(sel[13 + k]);
+            return first + m;
+        }
+        m -= cnt;
+    }
+    bias = 0;
+    return ws + m;
+}
+
+// S[q][h][m] = the score of key m of query q0 + q, KP[q][m] its position; one thread per score; K f32 or f16 (the cache)
+template <typename T4>
+kernel void dash_scores(constant DashAttnArgs & a [[buffer(0)]], device const float4 * Q [[buffer(1)]], device const T4 * K [[buffer(2)]],
+                        device const uint * SEL [[buffer(3)]], device float * S [[buffer(4)]], device uint * KP [[buffer(5)]],
+                        uint3 gid [[thread_position_in_grid]]) {
+    const uint m = gid.x, h = gid.y, t = a.q0 + gid.z, pos = a.pos0 + t, hd4 = a.n_embd / a.n_head / 4;
+    device const uint * sel = SEL + (ulong) t * 32;
+    if (m >= dash_n_keys(sel, pos)) return;
+    float bias;
+    const uint j = dash_key(sel, pos, m, bias);
+    S[((ulong) gid.z * a.n_head + h) * 512 + m] = score(Q + ((ulong) t * a.n_head + h) * hd4, K + ((ulong) j * a.n_head + h) * hd4, hd4) * a.scale + bias;
+    if (h == 0) KP[(ulong) gid.z * 512 + m] = j;
+}
+
+#define DASH_SCORES(name, T4) \
+    template [[host_name(name)]] kernel void dash_scores<T4>(constant DashAttnArgs & a [[buffer(0)]], device const float4 * Q [[buffer(1)]], \
+                                                            device const T4 * K [[buffer(2)]], device const uint * SEL [[buffer(3)]], \
+                                                            device float * S [[buffer(4)]], device uint * KP [[buffer(5)]], uint3 gid [[thread_position_in_grid]]);
+DASH_SCORES("dash_scores", float4)
+DASH_SCORES("dash_scores_f16", half4)
+#undef DASH_SCORES
+
+// Y[q0 + q][h]: one simdgroup per 8 values of a head, lane l chain l
+template <typename T4>
+kernel void dash_mix(constant DashAttnArgs & a [[buffer(0)]], device const float * S [[buffer(1)]], device const uint * KP [[buffer(2)]],
+                     device const T4 * V [[buffer(3)]], device const uint * SEL [[buffer(4)]], device float4 * Y [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
+    const uint h = tg.y, t = a.q0 + tg.z, pos = a.pos0 + t, n_key = dash_n_keys(SEL + (ulong) t * 32, pos);
+    const uint c4 = a.n_embd / 4, col = h * (c4 / a.n_head) + tg.x * 2;
+    device const float * s = S + ((ulong) tg.z * a.n_head + h) * 512;
+    device const uint * kp = KP + (ulong) tg.z * 512;
+    float mx = -INFINITY;
+    for (uint m = ti; m < n_key; m += 32) mx = max(mx, s[m]);
+    mx = simd_max(mx);
+    float4 y0 = 0, y1 = 0;
+    float den = 0;
+    for (uint m = ti; m < n_key; m += 32) {
+        const float e = exp(s[m] - mx);
+        device const T4 * v = V + (ulong) kp[m] * c4 + col;
+        den += e;
+        y0 = fma(float4(e), float4(v[0]), y0);
+        y1 = fma(float4(e), float4(v[1]), y1);
+    }
+    den = pairwise(den);
+    y0 = pairwise(y0);
+    y1 = pairwise(y1);
+    if (ti == 0) {
+        Y[(ulong) t * c4 + col] = y0 / den;
+        Y[(ulong) t * c4 + col + 1] = y1 / den;
+    }
+}
+
+#define DASH_MIX(name, T4) \
+    template [[host_name(name)]] kernel void dash_mix<T4>(constant DashAttnArgs & a [[buffer(0)]], device const float * S [[buffer(1)]], \
+                                                         device const uint * KP [[buffer(2)]], device const T4 * V [[buffer(3)]], \
+                                                         device const uint * SEL [[buffer(4)]], device float4 * Y [[buffer(5)]], \
+                                                         uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]);
+DASH_MIX("dash_mix", float4)
+DASH_MIX("dash_mix_f16", half4)
+#undef DASH_MIX

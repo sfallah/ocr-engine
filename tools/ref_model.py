@@ -70,6 +70,7 @@ class Gguf:
         self.reader = GGUFReader(path)
         self.t = {t.name: t for t in self.reader.tensors}
         self.used = []
+        self.arch = self.kv('general.architecture')   # key prefix of the language model: deepseek2-ocr or unlimited-ocr-2
 
     def kv(self, key, default=None):
         f = self.reader.fields.get(key)
@@ -110,8 +111,8 @@ def load(model_dir=MODEL_DIR, mmproj=MMPROJ, lm=LM):
     for g, key, want in ((V, 'clip.vision.sam.head_count', SAM_HEADS), (V, 'clip.vision.window_size', SAM_WINDOW),
                          (V, 'clip.vision.attention.head_count', 14 if is_v2(V) else CLIP_HEADS),
                          (V, 'clip.vision.attention.layer_norm_epsilon', np.float32(SAM_EPS)),
-                         (L, 'deepseek2-ocr.attention.head_count', LM_HEADS), (L, 'deepseek2-ocr.expert_used_count', MOE_TOP_K),
-                         (L, 'deepseek2-ocr.attention.layer_norm_rms_epsilon', np.float32(RMS_EPS))):
+                         (L, f'{L.arch}.attention.head_count', LM_HEADS), (L, f'{L.arch}.expert_used_count', MOE_TOP_K),
+                         (L, f'{L.arch}.attention.layer_norm_rms_epsilon', np.float32(RMS_EPS))):
         if g.kv(key) != want:
             raise ValueError(f'{os.path.basename(g.path)}: {key} = {g.kv(key)}, the reference assumes {want}')
     return V, L
@@ -698,7 +699,7 @@ def lm_qkv(xn, L, i):
 
 def lm_window(L):
     """W of the sliding window of the attention (deepseek2-ocr.attention.sliding_window); None without the key"""
-    w = L.kv('deepseek2-ocr.attention.sliding_window')
+    w = L.kv(f'{L.arch}.attention.sliding_window')
     return int(w) if w else None
 
 
@@ -741,7 +742,7 @@ def swiglu(x, w_gate, w_up, w_down):
 
 
 def lm_is_dense(L, i):
-    return i < int(L.kv('deepseek2-ocr.leading_dense_block_count'))
+    return i < int(L.kv(f'{L.arch}.leading_dense_block_count'))
 
 
 def lm_ffn_dense(xn, L, i):
@@ -791,10 +792,11 @@ def lm_ffn(xn, L, i):
     return lm_ffn_dense(xn, L, i) if lm_is_dense(L, i) else lm_moe(xn, L, i)
 
 
-def lm_layer(x, L, i, pos=None, n_ref=None):
-    """[n, 1280] -> [n, 1280]; pos defaults to 0..n-1; n_ref as in lm_attn"""
+def lm_layer(x, L, i, pos=None, n_ref=None, ctx=None):
+    """[n, 1280] -> [n, 1280]; pos defaults to 0..n-1; n_ref as in lm_attn; ctx: a DashContext for Unlimited-OCR-2"""
     pos = np.arange(x.shape[0]) if pos is None else pos
-    x = x + lm_attn(lm_attn_norm(x, L, i), L, i, pos, n_ref)
+    xn = lm_attn_norm(x, L, i)
+    x = x + (dash_attn(xn, L, i, ctx) if ctx is not None else lm_attn(xn, L, i, pos, n_ref))
     return x + lm_ffn(lm_ffn_norm(x, L, i), L, i)
 
 
@@ -812,7 +814,226 @@ def lm_head(x, L, chunk=16384):
 
 
 def lm_n_layers(L):
-    return int(L.kv('deepseek2-ocr.block_count'))
+    return int(L.kv(f'{L.arch}.block_count'))
+
+
+# ---------------------------------------------------------------- Unlimited-OCR-2: routed block-sparse attention
+# The attention of every decoder layer sees its local window (i - W, i] and up to K remote blocks of B positions that a
+# small router picks per query; positions carry a two-axis rotation (token count within the page, page mod 2).
+# Plan section 4.5; the values come from the attention.dash.* and rope.page2d.* keys of the file.
+
+DASH_ACT_CLAMP = 1.0e4   # _ACT_CLAMP, dash_attention.py:746: router norms, head_cls scores and block scores are clipped
+DASH_NEG = -1.0e4        # _ENTMAX_NEG, modeling_deepseekv2.py:65: a block that is no candidate inside the top-M window
+
+
+def is_dash(L):
+    return L.arch == 'unlimited-ocr-2'
+
+
+def dash_params(L):
+    p, r = f'{L.arch}.attention.dash.', f'{L.arch}.rope.page2d.'
+    P = {k: int(L.kv(p + k)) for k in ('block_size', 'local_blocks', 'top_m', 'top_k', 'index_dim',
+                                       'image_token_id', 'page_token_id')}
+    P.update(scale=np.asarray(L.kv(p + 'scale'), dtype=np.float64), floor=np.asarray(L.kv(p + 'floor'), dtype=np.float64),
+             sigma=float(L.kv(p + 'sigma')), eps=float(L.kv(p + 'norm_epsilon')),
+             inv_tok=np.asarray(L.kv(r + 'inv_freq_token'), dtype=np.float32),
+             inv_page=np.asarray(L.kv(r + 'inv_freq_page'), dtype=np.float32), page_mod=int(L.kv(r + 'page_mod')))
+    for key, want in (('stage0', 'head_cls'), ('token_freq_mode', 'resample')):
+        got = L.kv((p if key == 'stage0' else r) + key)
+        if got != want:
+            raise ValueError(f'{key} = {got!r}: the reference implements {want!r}')
+    if not L.kv(p + 'image_only'):
+        raise ValueError('image_only false is not implemented')
+    P['window'] = P['block_size'] * P['local_blocks']
+    return P
+
+
+def dash_pages(ids, image_mask, page_id):
+    """page metadata of a sequence (the prompt, then generated ids fed back), as the reference's prefill formula:
+    tok, page [n] the rotation coordinates; pf_cnt [n_pg] positions of each page up to the last image position;
+    image_page [n] page of an image position (-1 elsewhere); query_page [n] page a query is routed in (-1: none)"""
+    ids, img = np.asarray(ids), np.asarray(image_mask, dtype=bool)
+    n = len(ids)
+    cum = np.cumsum(ids == page_id)
+    if not img.any():
+        raise ValueError('no image position')
+    last = int(np.nonzero(img)[0].max())
+    N = int(cum[last])
+    if N == 0:
+        raise ValueError('no <PAGE> before the last image position (the reference falls back to 1D RoPE)')
+    pre = np.arange(n) <= last
+    page = np.where(pre, cum, np.maximum(cum - N, 0))
+    tok = np.empty(n, dtype=np.int64)
+    for v in np.unique(page):
+        sel = page == v
+        tok[sel] = np.arange(int(sel.sum()))
+    qp = np.where(pre, cum - 1, cum - 1 - N)
+    return dict(tok=tok, page=page, pf_cnt=np.bincount(page[pre], minlength=N + 1), n_pg=N + 1, last_img=last,
+                image_page=np.where(img, cum - 1, -1), query_page=np.where(qp < 0, -1, qp))
+
+
+def dash_step(tok, page, new_id, pf_cnt, n_pg, page_id):
+    """coordinates of the next generated position from those of the one before (_main_rope_coords): <PAGE> moves to
+    the next page (clamped to the prompt's last) and continues that page's count; any other token counts on"""
+    if new_id == page_id:
+        page = min(page + 1, n_pg - 1)
+        return int(pf_cnt[page]), page
+    return tok + 1, page
+
+
+def dash_page_cand(image_page, query_page, n, P):
+    """[n, n_blocks] bool: block b holds an image position of the query's page; a query without a page, or without
+    any such block, gets every block (the first fallback of _build_kl_candidate_mask)"""
+    bs = P['block_size']
+    nblk = -(-n // bs)
+    kp = np.full(nblk * bs, -1, dtype=np.int64)
+    kp[:len(image_page)] = image_page[:nblk * bs]
+    n_pg = max(int(kp.max()), int(np.max(query_page))) + 1
+    has = np.zeros((nblk, max(n_pg, 1)), dtype=bool)
+    b, t = np.nonzero(kp.reshape(nblk, bs) >= 0)
+    has[b, kp.reshape(nblk, bs)[b, t]] = True
+    qp = np.asarray(query_page[:n])
+    cand = np.where((qp >= 0)[:, None], has[:, np.maximum(qp, 0)].T, False)
+    cand[~cand.any(-1)] = True
+    return cand
+
+
+def dash_rope_table(tok, page, P):
+    """cos, sin [n, 64] of the 63 token pairs and the page pair: the angle formed in float32 as the reference forms
+    it, cos and sin of that angle rounded to float32"""
+    t = np.asarray(tok).astype(np.float32)[:, None]
+    p = (np.asarray(page) % P['page_mod']).astype(np.float32)[:, None]
+    ang = np.concatenate([t * P['inv_tok'][None], p * P['inv_page'][None]], axis=-1).astype(np.float64)
+    return np.cos(ang).astype(np.float32).astype(np.float64), np.sin(ang).astype(np.float32).astype(np.float64)
+
+
+def dash_rope(x, cos, sin):
+    """x [..., n, 128]: pairs (j, j + 64) rotated by the angles of row n (rotate_half)"""
+    h = x.shape[-1] // 2
+    x1, x2 = x[..., :h], x[..., h:]
+    return np.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
+
+
+def dash_gnorm(x, w, eps):
+    """the router's norm: x / rms(x), clipped, times w (the file stores 1 + the checkpoint's offset), clipped"""
+    y = x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
+    return np.clip(np.clip(y, -DASH_ACT_CLAMP, DASH_ACT_CLAMP) * w, -DASH_ACT_CLAMP, DASH_ACT_CLAMP)
+
+
+def dash_router_qk(xn, L, i, cos, sin, P):
+    """normed layer input [n, 1280] -> router query and key vectors [n, 128], rotated"""
+    q, k = (dash_gnorm(linear(xn, L(f'blk.{i}.dash_{c}.weight')), L(f'blk.{i}.dash_{c}_norm.weight'), P['eps'])
+            for c in 'qk')
+    return dash_rope(q, cos, sin), dash_rope(k, cos, sin)
+
+
+def dash_block_scores(iq, ik, L, i, qpos, P):
+    """-> [n_q, n_blocks] z(i, b) = q_i . kbar_b / sqrt(d) for the remote blocks b <= i // B - local_blocks, NaN for
+    the others. kbar_b: the block's keys averaged with softmax(k_t . head_cls / sqrt(d)) over its positions"""
+    n, d = ik.shape
+    bs = P['block_size']
+    nblk = -(-n // bs)
+    kk = np.zeros((nblk * bs, d))
+    kk[:n] = ik
+    kk = kk.reshape(nblk, bs, d)
+    real = (np.arange(nblk * bs) < n).reshape(nblk, bs)
+    aw = np.clip(kk @ L(f'blk.{i}.dash_head.weight') / math.sqrt(d), -DASH_ACT_CLAMP, DASH_ACT_CLAMP)
+    aw = np.where(real, aw, -np.inf)
+    w = np.exp(aw - aw.max(-1, keepdims=True))
+    w /= w.sum(-1, keepdims=True)
+    kbar = np.einsum('bt,btd->bd', w, kk)
+    z = np.clip(iq @ kbar.T / math.sqrt(d), -DASH_ACT_CLAMP, DASH_ACT_CLAMP)
+    remote = np.arange(nblk)[None, :] <= (np.asarray(qpos)[:, None] // bs - P['local_blocks'])
+    return np.where(remote, z, np.nan)
+
+
+def entmax15(x):
+    """1.5-entmax over the last axis (sort-based threshold, dash_attention.py:772-801)"""
+    x = (x - x.max(-1, keepdims=True)) / 2
+    xs = -np.sort(-x, axis=-1)
+    rho = np.arange(1, x.shape[-1] + 1)
+    mean = np.cumsum(xs, -1) / rho
+    ss = rho * (np.cumsum(xs * xs, -1) / rho - mean * mean)
+    tau = mean - np.sqrt(np.maximum((1 - ss) / rho, 0))
+    support = np.maximum((tau <= xs).sum(-1), 1)
+    tau_star = np.take_along_axis(tau, support[..., None] - 1, -1)
+    return np.maximum(x - tau_star, 0) ** 2
+
+
+def dash_select(z, cand, i, P):
+    """block scores [n, n_blocks] (NaN: not remote) and page candidates -> per query the kept blocks topi [n, K]
+    (descending score), their bias [n, K], valid [n, K] (a candidate; others are never attended), and the scaled
+    scores x [n, n_blocks] the order is taken on"""
+    remote = ~np.isnan(z)
+    c = remote & cand
+    c = np.where(c.any(-1, keepdims=True), c, remote)
+    x = np.where(c, np.nan_to_num(z) * (P['scale'][i] / math.sqrt(P['index_dim'])), DASH_NEG)
+    nblk = x.shape[-1]
+    M = max(1, min(P['top_m'], nblk))
+    K = max(1, min(P['top_k'], M))
+    order = np.argsort(-x, axis=-1, kind='stable')[:, :M]
+    prior = entmax15(np.take_along_axis(x, order, -1))[:, :K]
+    topi = order[:, :K]
+    valid = np.take_along_axis(c, topi, -1)
+    logp = np.log(np.maximum(prior, P['floor'][i]))
+    mu = np.where(valid, logp, 0).sum(-1, keepdims=True) / np.maximum(valid.sum(-1, keepdims=True), 1)
+    return topi, np.where(valid, (logp - mu) / P['sigma'], 0.0), valid, x
+
+
+def dash_mask(topi, bias, valid, n, P):
+    """[n, n] additive mask: 0 in the local window, the block's bias in a selected block, -inf elsewhere"""
+    bs, W = P['block_size'], P['window']
+    nblk = -(-n // bs)
+    blk = np.full((n, nblk), -np.inf)
+    r, s = np.nonzero(valid)
+    blk[r, topi[r, s]] = bias[r, s]
+    kpos = np.arange(n)
+    m = blk[:, kpos // bs]
+    local = (kpos[None, :] <= kpos[:, None]) & (kpos[None, :] > kpos[:, None] - W)
+    m[local] = 0.0
+    m[kpos[None, :] > kpos[:, None]] = -np.inf
+    return m
+
+
+def dash_attn_core(q, k, v, mask):
+    """rotated q, k and v [heads, n, hd], additive mask [n, n] -> [n, heads * hd]"""
+    out = np.empty_like(v)
+    for h in range(q.shape[0]):
+        out[h] = softmax((q[h] @ k[h].T) * q.shape[-1] ** -0.5 + mask) @ v[h]
+    return merge_heads(out)
+
+
+class DashContext:
+    """what every layer of one sequence shares: coordinates, rotation table, page candidates. route: optional
+    {layer: (topi, bias, valid)} used in place of the reference's own selection; trace: optional dict of stage outputs
+    under the dump names; routes: the reference's own selection per layer, filled as the layers run"""
+
+    def __init__(self, ids, image_mask, L, route=None, trace=None):
+        self.P = dash_params(L)
+        self.pages = dash_pages(ids, image_mask, self.P['page_token_id'])
+        self.n = len(ids)
+        self.pos = np.arange(self.n)
+        self.cos, self.sin = dash_rope_table(self.pages['tok'], self.pages['page'], self.P)
+        self.cand = dash_page_cand(self.pages['image_page'], self.pages['query_page'], self.n, self.P)
+        self.route, self.trace, self.routes = route or {}, trace, {}
+
+
+def dash_attn(xn, L, i, ctx):
+    """attention of decoder layer i for the normed input [n, 1280] -> [n, 1280]"""
+    P, t = ctx.P, ctx.trace
+    q, k, v = lm_qkv(xn, L, i)
+    qr, kr = dash_rope(q, ctx.cos, ctx.sin), dash_rope(k, ctx.cos, ctx.sin)
+    iq, ik = dash_router_qk(xn, L, i, ctx.cos, ctx.sin, P)
+    z = dash_block_scores(iq, ik, L, i, ctx.pos, P)
+    own = ctx.routes[i] = dash_select(z, ctx.cand, i, P)
+    topi, bias, valid = ctx.route.get(i, own[:3])
+    core = dash_attn_core(qr, kr, v, dash_mask(topi, bias, valid, xn.shape[0], P))
+    out = linear(core, L(f'blk.{i}.attn_output.weight'))
+    if t is not None:
+        p = f'lm_layer_{i:02d}_'
+        t.update({p + 'q_rot': qr, p + 'k_rot': kr, p + 'v': merge_heads(v), p + 'idx_q': iq, p + 'idx_k': ik,
+                  p + 'block_scores': z, p + 'attn_core_out': core, p + 'attn_out': out})
+    return out
 
 
 # ---------------------------------------------------------------- whole chain
@@ -896,13 +1117,13 @@ def encode_page(pixels, tiles, cols, rows, V, trace=None, detail=None):
     return t['image_embeds']
 
 
-def decode(x, L, trace=None, n_ref=None):
+def decode(x, L, trace=None, n_ref=None, ctx=None):
     """input embeddings [n, 1280] -> hidden states after the final norm [n, 1280]: one pass over the whole sequence,
     no cache. Attention is causal, or the window rule of lm_attn_mask if the file has a window: then the first
     n_ref positions are the prompt and the others are generated tokens fed back."""
     t = {} if trace is None else trace
     for i in range(lm_n_layers(L)):
-        x = t[f'lm_layer_{i:02d}_out'] = lm_layer(x, L, i, n_ref=n_ref)
+        x = t[f'lm_layer_{i:02d}_out'] = lm_layer(x, L, i, n_ref=n_ref, ctx=ctx)
     t['lm_norm_out'] = lm_final_norm(x, L)
     return t['lm_norm_out']
 

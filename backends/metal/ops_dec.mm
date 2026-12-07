@@ -24,6 +24,9 @@ struct RowsArgs { uint32_t c4, grouped, n_used, shared, res; };
 struct FfnInArgs { uint32_t n_in, rows, n_routed; };
 struct MoeOutArgs { uint32_t n_ff, n_ffs, n_out, n_used, res; };
 struct ArgmaxArgs { uint32_t n, n_part, n_banned; };
+struct DashSumArgs { uint32_t first, n_blk; };
+struct DashRouteArgs { uint32_t pos0, n_pages, n_blocks; float idx_scale, floor, inv_sigma; uint32_t z; };
+struct DashAttnArgs { uint32_t n_embd, n_head, pos0, q0; float scale; };
 
 template <typename A>
 id<MTLComputeCommandEncoder> bind(gpu * g, const A & a, std::initializer_list<gbuf> bufs) {
@@ -46,6 +49,7 @@ struct dec_ops {
     uint32_t cap = 0;            // tokens the grouping buffers are sized for
     gbuf     row, src, tile;     // of the selections grouped by expert
     gbuf     kf, vf;             // f16 cache: the key and value of a decode step in f32
+    gbuf     dash_s, dash_kp;    // routed attention: scores and key positions of Q_BLOCK queries
 };
 
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
@@ -66,7 +70,7 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
 
 void dec_ops_close(dec_ops * o) {
     if (!o) return;
-    for (gbuf b : { o->scores, o->den, o->cnt, o->ind, o->part_v, o->part_i, o->row, o->src, o->tile, o->kf, o->vf }) gpu_free(o->g, b);
+    for (gbuf b : { o->scores, o->den, o->cnt, o->ind, o->part_v, o->part_i, o->row, o->src, o->tile, o->kf, o->vf, o->dash_s, o->dash_kp }) gpu_free(o->g, b);
     delete o;
 }
 
@@ -234,6 +238,40 @@ void op_dec_argmax(dec_ops * o, gbuf logits, gbuf ban, uint32_t n_banned, gbuf i
     const ArgmaxArgs a = { n, N_PART, n_banned };
     metal_groups(bind(g, a, { logits, ban, o->part_v, o->part_i }), kernel(g, "argmax_part"), N_PART);
     metal_groups(bind(g, a, { o->part_v, o->part_i, id }), kernel(g, "argmax_final"), 1);
+}
+
+void op_dec_dash_qk(dec_ops * o, gbuf a, gweight ga, gbuf b, gweight gb, gbuf tab, uint32_t n, uint32_t pos0, float eps) {
+    op_rmsnorm(o->g, a, ga, a, n, DASH_DIM, eps);
+    op_rmsnorm(o->g, b, gb, b, n, DASH_DIM, eps);
+    const RopeArgs args = { DASH_DIM, DASH_DIM, pos0 };
+    metal_grid(bind(o->g, args, { tab, a, b }), kernel(o->g, "rope"), DASH_DIM / 2, n, 2);
+}
+
+void op_dec_dash_summary(dec_ops * o, gbuf keys, gweight head, gbuf kbar, uint32_t first, uint32_t n_blk) {
+    const DashSumArgs a = { first, n_blk };
+    metal_groups(bind(o->g, a, { keys, head.b, kbar }), kernel(o->g, "dash_summary"), std::max(n_blk, 1u));
+}
+
+void op_dec_dash_route(dec_ops * o, gbuf iq, gbuf kbar, gbuf pages, gbuf qpage, gbuf sel, gbuf z, uint32_t n, uint32_t pos0, uint32_t n_pages,
+                       uint32_t n_blocks, float idx_scale, float floor, float inv_sigma) {
+    if (n_blocks > 4096) { fprintf(stderr, "ops_dec: the routed attention takes 4096 blocks at most\n"); abort(); }
+    const DashRouteArgs a = { pos0, n_pages, n_blocks, idx_scale, floor, inv_sigma, z.id != 0 };
+    metal_groups(bind(o->g, a, { iq, kbar, pages, qpage, sel, z.id ? z : sel }), kernel(o->g, "dash_route"), n);
+}
+
+void op_dec_dash_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n, uint32_t pos0, bool kv16) {
+    gpu * g = o->g;
+    const uint32_t n_head = o->dm.n_head, hd = o->dm.n_embd / n_head, keys = DASH_WINDOW + DASH_KEEP * DASH_BLOCK;
+    if (!o->dash_s.id) {
+        o->dash_s = gpu_alloc(g, (size_t) Q_BLOCK * n_head * keys * 4);
+        o->dash_kp = gpu_alloc(g, (size_t) Q_BLOCK * keys * 4);
+    }
+    for (uint32_t q0 = 0; q0 < n; q0 += Q_BLOCK) {
+        const uint32_t nq = std::min(Q_BLOCK, n - q0);
+        const DashAttnArgs a = { o->dm.n_embd, n_head, pos0, q0, (float) (1.0 / std::sqrt((double) hd)) };
+        metal_grid(bind(g, a, { q, k, sel, o->dash_s, o->dash_kp }), kernel(g, kv16 ? "dash_scores_f16" : "dash_scores"), keys, n_head, nq);
+        metal_groups(bind(g, a, { o->dash_s, o->dash_kp, v, sel, y }), kernel(g, kv16 ? "dash_mix_f16" : "dash_mix"), hd / 8, n_head, nq);
+    }
 }
 
 } // namespace eng

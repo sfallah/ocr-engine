@@ -1,7 +1,12 @@
-// ocr <image> --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode gundam|base] [--guard n] [--guard-window n]
-//     [--max-tokens n] [--plain] [--stats] [--kv-f32]
-// ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one image path a line from
-// stdin and answers each with "@@page <bytes>\n" and the text, so a caller can time a warm page from outside.
+// ocr <image>... --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n]
+//     [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32]
+// ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one document a line from
+// stdin (image paths separated by tabs) and answers each with "@@page <bytes>\n" and the text, so a caller can time
+// a warm page from outside.
+// Several images are the pages of one document; only Unlimited-OCR-2 takes them. Its --mode auto tiles a single
+// page and gives several pages one view each; --ctx sets the positions of the document (default 32768);
+// --max-page-tokens and --no-page-guard set its page guard; --guard-window sets the window of one page and of
+// several. --plain is refused for it: its raw output is layout blocks.
 // Prompt, guard and output limit default to the model's release settings; --guard 0 switches the guard off.
 // --kv-f32 keeps the decoder's cache in f32, the reference regime, instead of f16.
 #include "engine.h"
@@ -11,14 +16,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
+#include <vector>
 
 using namespace eng;
 
 int main(int argc, char ** argv) {
-    std::string image, lm, mmproj, err;
+    std::string lm, mmproj, err;
     std::string prompt, mode;
-    int guard = -1, guard_window = -1, max_tokens = -1;
-    bool stats = false, plain = false, kv_f16 = true, serve = false;
+    std::vector<std::string> images;
+    int guard = -1, guard_window = -1, max_tokens = -1, ctx = 0, max_page_tokens = -1;
+    bool stats = false, plain = false, kv_f16 = true, serve = false, page_guard = true;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto val = [&]() -> const char * {
@@ -31,34 +39,45 @@ int main(int argc, char ** argv) {
         else if (a == "--guard") guard = atoi(val());
         else if (a == "--guard-window") guard_window = atoi(val());
         else if (a == "--max-tokens") max_tokens = atoi(val());
+        else if (a == "--ctx") ctx = atoi(val());
+        else if (a == "--max-page-tokens") max_page_tokens = atoi(val());
+        else if (a == "--no-page-guard") page_guard = false;
         else if (a == "--stats") stats = true;
         else if (a == "--plain") plain = true;
         else if (a == "--kv-f32") kv_f16 = false;
         else if (a == "--serve") serve = true;
         else if (a == "--mode") {
             mode = val();
-            if (mode != "base" && mode != "gundam") { fprintf(stderr, "unknown mode %s\n", mode.c_str()); return 2; }
+            if (mode != "auto" && mode != "base" && mode != "gundam") { fprintf(stderr, "unknown mode %s\n", mode.c_str()); return 2; }
         }
-        else if (a[0] != '-' && image.empty()) image = a;
+        else if (a[0] != '-') images.push_back(a);
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if ((image.empty() && !serve) || lm.empty() || mmproj.empty()) {
-        fprintf(stderr, "usage: %s <image> | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode gundam|base] [--guard n] [--guard-window n] [--max-tokens n] [--plain] [--stats] [--kv-f32]\n", argv[0]);
+    if ((images.empty() && !serve) || lm.empty() || mmproj.empty() || ctx < 0) {
+        fprintf(stderr, "usage: %s <image>... | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32]\n", argv[0]);
         return 2;
     }
-    image_u8 img;
-    if (!serve && !image_load(image, img, err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
-    engine * e = engine_open(lm, mmproj, 0, err, kv_f16);
+    engine * e = engine_open(lm, mmproj, (uint32_t) ctx, err, kv_f16);
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    const bool unl2 = !engine_orient(e);
+    if (unl2 && plain) { fprintf(stderr, "--plain is not available for this model: its output is layout blocks\n"); engine_close(e); return 2; }
     ocr_params p = engine_defaults(e);
     if (!prompt.empty()) p.prompt = prompt;
     if (mode == "base") p.mode = { 1024, 1024, false };
+    if (unl2 && !mode.empty()) p.pages = mode == "auto" ? PAGES_AUTO : mode == "gundam" ? PAGES_TILES : PAGES_BASE;
     if (guard >= 0) p.guard.n = guard;
-    if (guard_window >= 0) p.guard.window = guard_window;
+    if (guard_window >= 0) p.guard.window = p.guard_window_pages = guard_window;
     if (max_tokens >= 0) p.max_new_tokens = max_tokens;
-    const auto page = [&](const image_u8 & im, std::string & text) {
+    if (max_page_tokens >= 0) p.max_page_tokens = max_page_tokens;
+    p.page_guard = page_guard;
+    const auto load = [&](const std::vector<std::string> & paths, std::vector<image_u8> & pages) {
+        pages.assign(paths.size(), image_u8());
+        for (size_t i = 0; i < paths.size(); i++) if (!image_load(paths[i], pages[i], err, engine_orient(e))) return false;
+        return true;
+    };
+    const auto page = [&](const std::vector<image_u8> & ims, std::string & text) {
         ocr_result r;
-        if (!engine_ocr(e, im, p, r, err)) return false;
+        if (!engine_ocr_pages(e, ims, p, r, err)) return false;
         text = (plain ? strip_grounding(r.text) : r.text) + "\n";
         if (stats) {
             const int n = (int) r.ids.size();
@@ -70,15 +89,22 @@ int main(int argc, char ** argv) {
     };
     bool ok = true;
     std::string text;
+    std::vector<image_u8> pages;
     if (!serve) {
-        ok = page(img, text);
+        ok = load(images, pages) && page(pages, text);
         if (ok) fputs(text.c_str(), stdout);
         else fprintf(stderr, "%s\n", err.c_str());
     } else {
         // every page starts from its file, as a cold run does; a failed page answers with its error and the loop goes on
-        for (std::string path; std::getline(std::cin, path);) {
-            if (path.empty()) continue;
-            if (!image_load(path, img, err) || !page(img, text)) text = "error: " + err + "\n";
+        for (std::string line; std::getline(std::cin, line);) {
+            if (line.empty()) continue;
+            std::vector<std::string> paths;
+            for (size_t at = 0; at <= line.size();) {
+                const size_t tab = std::min(line.find('\t', at), line.size());
+                if (tab > at) paths.push_back(line.substr(at, tab - at));
+                at = tab + 1;
+            }
+            if (!load(paths, pages) || !page(pages, text)) text = "error: " + err + "\n";
             printf("@@page %zu\n", text.size());
             fwrite(text.data(), 1, text.size(), stdout);
             fflush(stdout);

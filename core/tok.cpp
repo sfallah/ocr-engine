@@ -16,7 +16,7 @@ namespace {
 #include "tok_unicode.inc"
 
 // tokenizer.ggml.token_type values the family uses
-enum : uint8_t { TOKEN_NORMAL = 1, TOKEN_CONTROL = 3, TOKEN_UNUSED = 5 };
+enum : uint8_t { TOKEN_NORMAL = 1, TOKEN_CONTROL = 3, TOKEN_USER = 4, TOKEN_UNUSED = 5 };
 
 // what the pre-tokenizer regexes tell apart; the first six are the classes of the table
 enum : uint8_t { K_OTHER, K_L, K_M, K_N, K_P, K_S, K_SPACE, K_NEWLINE };
@@ -208,7 +208,7 @@ bool tokenizer::load(const gguf_file & f, std::string & err) {
     for (int64_t i = 0; i < n; i++) {
         int32_t t;
         memcpy(&t, types + 4 * i, 4);
-        if (t != TOKEN_NORMAL && t != TOKEN_CONTROL && t != TOKEN_UNUSED) {
+        if (t != TOKEN_NORMAL && t != TOKEN_CONTROL && t != TOKEN_USER && t != TOKEN_UNUSED) {
             err = "tokenizer: token type " + std::to_string(t) + " is not supported";
             return false;
         }
@@ -231,9 +231,10 @@ bool tokenizer::load(const gguf_file & f, std::string & err) {
     for (int32_t i = 0; i < n; i++) {
         const std::string_view text = token_text(i);
         ids_.emplace(text, i);
-        if (type_[i] != TOKEN_CONTROL || text.empty()) continue;
+        if ((type_[i] != TOKEN_CONTROL && type_[i] != TOKEN_USER) || text.empty()) continue;
         control_.emplace(text, i);
         control_lead_[(uint8_t) text[0]] = true;
+        user_lead_[(uint8_t) text[0]] |= type_[i] == TOKEN_USER;
         lens.insert(text.size());
     }
     control_lens_.assign(lens.begin(), lens.end());
@@ -274,12 +275,13 @@ std::string_view tokenizer::token_text(int32_t id) const {
     return std::string_view(text_).substr(offs_[id], offs_[id + 1] - offs_[id]);
 }
 
-// the longest control token s starts with, -1 if none: HF finds added tokens leftmost-longest
-int32_t tokenizer::control_at(std::string_view s) const {
+// the longest control or user-defined token s starts with, -1 if none: HF finds added tokens leftmost-longest.
+// users_only: what HF still finds with split_special_tokens, its added tokens that are not special
+int32_t tokenizer::control_at(std::string_view s, bool users_only) const {
     for (const size_t len : control_lens_) {
         if (len > s.size()) continue;
         const auto it = control_.find(s.substr(0, len));
-        if (it != control_.end()) return it->second;
+        if (it != control_.end() && (!users_only || type_[it->second] == TOKEN_USER)) return it->second;
     }
     return -1;
 }
@@ -288,8 +290,9 @@ std::vector<int32_t> tokenizer::encode(std::string_view text, bool add_bos, bool
     std::vector<int32_t> out;
     if (add_bos) out.push_back(bos_);
     size_t begin = 0;   // start of the text not encoded yet
-    for (size_t i = 0; parse_special && i < text.size(); ) {
-        const int32_t id = control_lead_[(uint8_t) text[i]] ? control_at(text.substr(i)) : -1;
+    const bool * lead = parse_special ? control_lead_ : user_lead_;
+    for (size_t i = 0; i < text.size(); ) {
+        const int32_t id = lead[(uint8_t) text[i]] ? control_at(text.substr(i), !parse_special) : -1;
         if (id < 0) { i++; continue; }
         encode_plain(text.substr(begin, i - begin), out);
         out.push_back(id);

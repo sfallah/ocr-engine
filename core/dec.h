@@ -10,6 +10,11 @@
 // A model with a sliding window (attention.sliding_window = W in its file) attends from a generated position to
 // the prompt and to the last W positions, itself among them; inside the prompt attention is causal. Either way
 // the keys of a position are summed in position order.
+//
+// A model with routed attention (attention.dash.* in its file, Unlimited-OCR-2) attends from a position to the 128
+// before it and itself, and to at most 12 blocks of 32 positions further back that a router picks per layer
+// (ops_dec.h). Positions are rotated by their page coordinates (pages.h); the host writes the rows of the prompt
+// before a prefill and the row of a generated position before its step. Prefill and decode run the same kernels.
 #pragma once
 
 #include "backend.h"
@@ -18,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace eng {
 
@@ -52,6 +58,8 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned);
 // A prefill whose positions from n_ref on are generated ones, as teacher forcing computes them in one pass; the
 // plan must fit the cache. With n_ref >= n_ctx no position ever is one: the window is off for the sequence.
 bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err);
+// The token the last dec_next chose becomes token: a guard forced it.
+void dec_replace(decoder * d, int32_t token);
 // Takes back the latest position, which held token: the next dec_next computes it again.
 void dec_rewind(decoder * d, int32_t token);
 
@@ -82,6 +90,19 @@ void dec_router(decoder * d, uint32_t il, gbuf xn, gbuf logits, gbuf ids, gbuf w
 void dec_routed(decoder * d, uint32_t il, gbuf xn, gbuf ids, gbuf w, gbuf y, uint32_t n);        // prefill kernels for any n
 void dec_moe(decoder * d, uint32_t il, gbuf xn, gbuf y, uint32_t n);
 void dec_layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t n_ref);
+// Routed attention (a file with attention.dash keys, Unlimited-OCR-2). The page coordinates of the sequence ids,
+// positions from n_ref on generated ones: dec_layer, dec_attn and the stages below use them, a prefill sets its own.
+bool dec_dash_coords(decoder * d, const std::vector<int32_t> & ids, uint32_t n_ref, std::string & err);
+// the router's queries and keys [dec_rows(n)][128] of layer il from the normed rows xn, normed and rotated
+void dec_dash_router(decoder * d, uint32_t il, gbuf xn, gbuf iq, gbuf ik, uint32_t n);
+// the summaries of the blocks of the keys ik [n][128], then the selections of the queries iq: sel [n] dash_sel,
+// z none or [n][n / 32 rounded up] the scores of every query's remote blocks
+void dec_dash_route(decoder * d, uint32_t il, gbuf iq, gbuf ik, gbuf sel, gbuf z, uint32_t n);
+// the attention of the rotated queries q over the keys k and values v [n][n_embd] (position = row) of the selections sel
+void dec_dash_attn(decoder * d, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n);
+// [n] dash_sel, the selections of the last layer run
+gbuf dec_dash_sel(decoder * d);
+
 void dec_final_norm(decoder * d, gbuf x, gbuf y, uint32_t n);
 void dec_head(decoder * d, gbuf x, gbuf logits, uint32_t n);                      // [n][n_vocab]
 

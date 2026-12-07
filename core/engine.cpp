@@ -7,6 +7,7 @@
 #include "plan.h"
 #include "tok.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 
@@ -28,6 +29,10 @@ struct engine {
     enc_qwen  qwen;
     decoder * dec = nullptr;
     uint32_t  n_ctx = 0;
+    bool      dash = false;                   // Unlimited-OCR-2: routed attention, several pages
+    int32_t   page_id = -1;
+    gbuf      doc_global, doc_tiles;          // the features of a document's pages
+    size_t    doc_global_bytes = 0, doc_tiles_bytes = 0;
 };
 
 static const uint32_t max_tiles = 32;   // the most any model of the family makes
@@ -54,6 +59,18 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
         if (!e->lm.get_int(std::string(arch) + ".context_length", v) || v < 1) { err = "the language model has no context length"; ok = false; }
         e->ctx_len = (uint32_t) v;
         if (e->max_tiles > (int) max_tiles) { err = "the model makes more tiles than the engine is set up for"; ok = false; }
+        int64_t img = -1, pg = -1;
+        const std::string pd = std::string(arch) + ".attention.dash.";
+        if (ok && e->lm.get_int(pd + "block_size", v)) {
+            e->dash = true;
+            e->page_id = e->tok.token_id("<PAGE>");
+            if (!e->lm.get_int(pd + "image_token_id", img) || !e->lm.get_int(pd + "page_token_id", pg) || img != e->tok.token_id("<image>") || pg != e->page_id) {
+                err = "the routed attention's image and page tokens are not the tokenizer's <image> and <PAGE>";
+                ok = false;
+            }
+            if (n_ctx == 0) n_ctx = std::min<uint32_t>(32768, e->ctx_len);
+            if (n_ctx > e->ctx_len) { err = "the context is larger than the model's " + std::to_string(e->ctx_len) + " positions"; ok = false; }
+        }
         // a page of n tiles in one column has 110 n tile positions; the global view and its separator add 273.
         // DeepSeek-OCR-2: 144 a tile and 257.
         const uint32_t n_prompt = (e->v2 ? 144 * e->max_tiles + 257 : 110 * e->max_tiles + 273) + max_text;
@@ -87,7 +104,12 @@ ocr_params engine_defaults(const engine * e) {
     ocr_params p;
     p.mode.image_size = e->tile;
     p.guard.n = 35;
-    if (e->window) {   // the sequence limit of the decoder is the context length, as HF's max_length
+    if (e->dash) {
+        p.prompt = "Multi page parsing.";
+        p.guard.window = 128;
+        p.guard_window_pages = 1024;
+        p.max_page_tokens = 20000;
+    } else if (e->window) {   // the sequence limit of the decoder is the context length, as HF's max_length
         p.prompt = "<image>document parsing.";
         p.guard.window = 128;
     } else {
@@ -103,12 +125,17 @@ void engine_close(engine * e) {
         enc_clip_free(e->clip);
         enc_qwen_free(e->qwen);
         enc_sam_free(e->sam);
+        gpu_free(e->g, e->doc_global);
+        gpu_free(e->g, e->doc_tiles);
         gpu_close(e->g);
     }
     delete e;
 }
 
+bool engine_orient(const engine * e) { return !e->dash; }
+
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
+    if (e->dash) return engine_ocr_pages(e, { img }, p, out, err);
     out = ocr_result();
     double t0 = now_ms();
     image_views views;
@@ -177,4 +204,105 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
     return true;
 }
 
+// buf holds at least bytes, its contents dropped
+static void grow(gpu * g, gbuf & buf, size_t & cap, size_t bytes) {
+    if (bytes <= cap) return;
+    gpu_free(g, buf);
+    cap = bytes;
+    buf = gpu_alloc(g, cap);
+}
+
+bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
+    if (!e->dash) {
+        if (pages.size() != 1) { err = "the model reads one page at a time"; return false; }
+        return engine_ocr(e, pages[0], p, out, err);
+    }
+    out = ocr_result();
+    if (pages.empty()) { err = "no page"; return false; }
+    double t0 = now_ms();
+    const size_t n = pages.size(), c = dec_n_embd(e->dec);
+    const bool tiled = p.pages == PAGES_TILES || (p.pages == PAGES_AUTO && n == 1);
+    std::vector<image_views> views(n);
+    std::vector<view_layout> layouts(n);
+    for (size_t i = 0; i < n; i++) {
+        // a page without tiles is padded straight to the global view, as the release does
+        const image_mode mode = tiled ? image_mode{ 1024, e->tile, true } : image_mode{ 1024, 1024, false };
+        if (!image_preprocess(pages[i], mode, views[i], err, e->min_tiles, e->max_tiles, e->tile)) return false;
+        layouts[i] = { 1024, e->tile, true, views[i].cols, views[i].rows, true };
+    }
+    prompt_plan plan;
+    if (!build_prompt_pages(e->tok, p.prompt, layouts, plan, err)) return false;
+    out.n_prompt = (int) plan.ids.size();
+    if (plan.ids.size() + 1 > e->n_ctx) {
+        err = "the document has " + std::to_string(plan.ids.size()) + " prompt positions, the context holds " + std::to_string(e->n_ctx);
+        return false;
+    }
+    dec_reserve(e->dec, (uint32_t) plan.ids.size());
+    out.preprocess_ms = now_ms() - t0;
+
+    // Pages through the towers one after the other, their features into the document buffers by way of the host
+    // (a copy on the GPU would save the round trip).
+    t0 = now_ms();
+    const size_t ng = (size_t) plan.n_global * plan.n_global, nl = (size_t) plan.n_local * plan.n_local;
+    std::vector<float> glob(n * ng * c), tiles;
+    for (size_t i = 0; i < n; i++) {
+        const image_views & v = views[i];
+        const uint32_t n_tiles = v.cols * v.rows > 1 ? v.cols * v.rows : 0;
+        if (n_tiles > max_tiles || v.global_size != 1024) { err = "view larger than the engine is set up for"; return false; }
+        if (n_tiles) {
+            grow(e->g, e->tile_pixels, e->tile_bytes, v.tiles.size() * 4);
+            gpu_write(e->g, e->tile_pixels, v.tiles.data(), v.tiles.size() * 4);
+            const gbuf feat = enc_sam_run(e->sam, e->tile_pixels, v.tile_size, n_tiles, err);
+            const gbuf t = feat.id ? enc_clip_run(e->clip, feat, (uint32_t) nl, n_tiles, err) : gbuf();
+            if (!t.id) return false;
+            tiles.resize(tiles.size() + n_tiles * nl * c);
+            gpu_read(e->g, t, &tiles[tiles.size() - n_tiles * nl * c], n_tiles * nl * c * 4);
+        }
+        gpu_write(e->g, e->pixels, v.global.data(), v.global.size() * 4);
+        const gbuf feat = enc_sam_run(e->sam, e->pixels, 1024, 1, err);
+        const gbuf image = feat.id ? enc_clip_run(e->clip, feat, (uint32_t) ng, 1, err) : gbuf();
+        if (!image.id) return false;
+        gpu_read(e->g, image, &glob[i * ng * c], ng * c * 4);
+    }
+    grow(e->g, e->doc_global, e->doc_global_bytes, dec_rows(n * ng) * c * 4);
+    gpu_write(e->g, e->doc_global, glob.data(), glob.size() * 4);
+    if (!tiles.empty()) {
+        grow(e->g, e->doc_tiles, e->doc_tiles_bytes, dec_rows(tiles.size() / c) * c * 4);
+        gpu_write(e->g, e->doc_tiles, tiles.data(), tiles.size() * 4);
+    }
+    out.encode_ms = now_ms() - t0;
+
+    t0 = now_ms();
+    if (!dec_prefill(e->dec, plan, e->doc_global, tiles.empty() ? gbuf() : e->doc_tiles, err)) return false;
+    gpu_sync(e->g);
+    out.prefill_ms = now_ms() - t0;
+
+    // the release's chain on the generated ids: the n-gram guard, the page guard, then the most likely token
+    t0 = now_ms();
+    ngram_guard ng_guard = p.guard;
+    if (n > 1 && p.guard_window_pages > 0) ng_guard.window = p.guard_window_pages;
+    page_guard pg;
+    pg.expected_pages = p.page_guard ? (int) std::count(plan.ids.begin(), plan.ids.end(), e->page_id) : 0;
+    pg.max_page_tokens = p.max_page_tokens;
+    pg.page_id = e->page_id;
+    pg.eos_id = e->tok.eos();
+    std::vector<int32_t> banned;
+    const int limit = std::min<int>(p.max_new_tokens, (int) dec_n_max(e->dec) - out.n_prompt);
+    bool ended = false;
+    while ((int) out.ids.size() < limit && !ended) {
+        const int32_t must = guard_chain(ng_guard, pg, out.ids.data(), out.ids.size(), banned);
+        int32_t id = dec_next(e->dec, must >= 0 ? nullptr : banned.data(), must >= 0 ? 0 : banned.size());
+        if (id < 0) { err = "no token could be chosen"; return false; }
+        if (must >= 0) dec_replace(e->dec, id = must);
+        if (out.ids.empty()) out.first_token_ms = now_ms() - t0;
+        out.ids.push_back(id);
+        ended = id == e->tok.eos();
+    }
+    out.decode_ms = now_ms() - t0;
+    out.hit_limit = !ended;
+    out.text = e->tok.decode(out.ids.data(), out.ids.size() - (ended ? 1 : 0));
+    return true;
+}
+
 } // namespace eng
+

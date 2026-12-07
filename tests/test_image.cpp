@@ -136,6 +136,24 @@ int main(int argc, char ** argv) {
         else record(group, false, line);
     }
 
+    // without orientation every exif_* file gives the pixels it stores, those of exif_1
+    int n_raw = 0;
+    for (const char * f : { "exif_2", "exif_3", "exif_4", "exif_5", "exif_6", "exif_7", "exif_8", "exif_1_xmp_6", "exif_be_6",
+                            "exif_two_segments_6" }) {
+        image_u8 raw;
+        std::string e;
+        CHECK(image_load(root + "decode/" + f + ".jpg", raw, e, false) && same_u8(raw, "decode/exif_1.jpg.npy"));
+        n_raw++;
+    }
+    for (const char * f : { "exif_2", "exif_3", "exif_4", "exif_5", "exif_6", "exif_7", "exif_8", "exif_9", "exif_after_idat", "exif_be_7",
+                            "exif_be_long_8", "exif_byte_6", "exif_far_values_8", "exif_long_5", "exif_two_values_6", "exif_no_values_xmp_6" }) {
+        image_u8 raw;
+        std::string e;
+        CHECK(image_load(root + "decode/" + f + ".png", raw, e, false) && same_u8(raw, "decode/exif_1.png.npy"));
+        n_raw++;
+    }
+    printf("  %-13s %5d cases\n", "no orient", n_raw);
+
     image_u8 img, same;
     image_views v;
     std::string err;

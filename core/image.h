@@ -31,8 +31,9 @@ struct image_views {
     std::vector<float> tiles;    // [cols * rows, 3, tile_size, tile_size], tiles row by row
 };
 
-// PNG or JPEG file, as load_image() + convert("RGB") of the release: orientation applied, alpha dropped
-bool image_load(const std::string & path, image_u8 & img, std::string & err);
+// PNG or JPEG file, as load_image() + convert("RGB") of the release: orientation applied, alpha dropped.
+// Unlimited-OCR-2's release opens the file without applying the orientation: orient false.
+bool image_load(const std::string & path, image_u8 & img, std::string & err, bool orient = true);
 
 // PIL Image.resize((w, h)) of an RGB image, i.e. bicubic, as Pillow 12.2 or later computes it
 bool image_resize(const image_u8 & src, int w, int h, image_u8 & dst, std::string & err);
