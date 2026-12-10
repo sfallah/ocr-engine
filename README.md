@@ -42,24 +42,28 @@ build/ocr page.png --lm deepseek-ocr-bf16.gguf --mmproj mmproj-deepseek-ocr-bf16
 The engine reads the model family from the GGUF. Prompt, tiling and repetition guard default to the release settings
 of each model.
 
-Unlimited-OCR-2 reads several pages as one document: give the image paths in order.
+Unlimited-OCR and Unlimited-OCR-2 read several pages as one document: give the image paths in order.
 
 ```sh
-build/ocr p1.png p2.png p3.png --lm unlimited-ocr-2-bf16.gguf --mmproj mmproj-unlimited-ocr-2-bf16.gguf
+build/ocr p1.png p2.png p3.png --lm unlimited-ocr-bf16.gguf --mmproj mmproj-unlimited-ocr-bf16.gguf
 ```
 
-Its output is the model's raw layout blocks (`<PAGE><BLOCK>title<LEVEL1>[x1,y1,x2,y2]<FORK>...`), one `<PAGE>` per
+Unlimited-OCR reads the pages as the release's `infer_multi()` does: one 1024 view a page, the prompt
+`<image>Multi page parsing.`, the repetition guard over the last 1024 tokens. Its output is the model's text with a
+`<PAGE>` in front of each page; `--plain` gives the release's `result.md` layout without the picture links.
+
+Unlimited-OCR-2's output is the model's raw layout blocks (`<PAGE><BLOCK>title<LEVEL1>[x1,y1,x2,y2]<FORK>...`), one `<PAGE>` per
 page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-OCR) turns it into Markdown.
 
 | Option | |
 |---|---|
 | `--prompt text` | replace the default prompt |
-| `--mode base` | one 1024 view instead of tiles; Unlimited-OCR-2 also takes `gundam` (tiles) and `auto` (default: tiles for one page, one view a page for several) |
-| `--ctx n` | Unlimited-OCR-2: positions of the document, default 32768, at most 131072 |
+| `--mode base` | one 1024 view instead of tiles; also `gundam` (tiles) and `auto` (default: tiles for one page, one view a page for several); Unlimited-OCR refuses tiles for several pages |
+| `--ctx n` | Unlimited-OCR: the cache's positions (default: it grows to the document, at most 32768); Unlimited-OCR-2: positions of the document, default 32768, at most 131072 |
 | `--max-page-tokens n`, `--no-page-guard` | Unlimited-OCR-2: the page guard (as many `<PAGE>` as pages, 20000 tokens a page) |
 | `--guard n`, `--guard-window n` | repetition guard; `--guard 0` turns it off |
 | `--max-tokens n` | stop after n tokens |
-| `--plain` | drop the grounding tags from the output (not for Unlimited-OCR-2) |
+| `--plain` | drop the grounding tags from the output; several pages of Unlimited-OCR: the `result.md` layout (not for Unlimited-OCR-2) |
 | `--stats` | print token counts and timings to stderr |
 | `--kv-f32`, `--kv-f16` | the attention cache in f32 or f16; default f16, for Unlimited-OCR-2 f32 |
 | `--serve` | load once, then read one document a line from stdin (image paths separated by tabs) and answer each with `@@page <bytes>` and the text |

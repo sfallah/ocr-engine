@@ -37,5 +37,16 @@ int main(int argc, char ** argv) {
     }
     CHECK(n_items > 1000 && n_boxes > 500);
     printf("post: %d texts, %d items, %d with boxes\n", n_cases, n_items, n_boxes);
+
+    // several pages as Unlimited-OCR's infer_multi() returns them with save_results, without the pictures' lines
+    bin_reader d(goldens + "/post/pages.bin");
+    CHECK(d.ok());
+    const int n_docs = d.ok() ? d.i32() : 0;
+    CHECK(n_docs > 1000);
+    for (int c = 0; c < n_docs; c++) {
+        const std::string text = str(d), plain = str(d);
+        CHECK(plain_pages(text, (size_t) d.i32()) == plain);
+    }
+    printf("post: %d documents\n", n_docs);
     return test_result("post");
 }

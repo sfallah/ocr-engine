@@ -54,6 +54,9 @@ bool build_prompt(int32_t bos, int32_t image_token, const std::vector<std::vecto
 // put BOS in front. With a view the prompt must hold "<image>" exactly once, without a view not at all.
 bool build_prompt(const tokenizer & tok, std::string_view prompt, const view_layout * v, prompt_plan & out, std::string & err);
 
+// The same for the pages of a document, as Unlimited-OCR's infer_multi() places them: all at the one "<image>"
+bool build_prompt(const tokenizer & tok, std::string_view prompt, const std::vector<view_layout> & pages, prompt_plan & out, std::string & err);
+
 // Unlimited-OCR-2: every page one view, a 1024 global view and tiles of 640 (2 to max_tiles of them) for a page
 // larger than a tile when tiled; auto tiles a single page only, as the release's crop_mode None does
 enum page_mode { PAGES_AUTO, PAGES_TILES, PAGES_BASE };

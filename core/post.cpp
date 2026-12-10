@@ -1,5 +1,7 @@
 #include "post.h"
 
+#include "plan.h"
+
 #include <cstdlib>
 
 namespace eng {
@@ -120,6 +122,37 @@ std::string strip_grounding(std::string_view text) {
         out.push_back(text[i++]);
     }
     return out;
+}
+
+// str.replace()
+static void replace_all(std::string & s, std::string_view what, std::string_view with) {
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + with.size())) s.replace(at, what.size(), with);
+}
+
+std::string plain_pages(std::string_view text, size_t n_pages) {
+    static const std::string_view PAGE = "<PAGE>", REF_IMAGE = "<|ref|>image<|/ref|>";
+    std::string out;
+    size_t n = 0;
+    for (size_t at = text.find(PAGE); at != std::string_view::npos; n++) {
+        const size_t from = at + PAGE.size();
+        at = text.find(PAGE, from);
+        std::string page(py_strip(text.substr(from, at == std::string_view::npos ? at : at - from)));
+        if (n < n_pages) {
+            std::vector<std::string> image, other;
+            for (const ground_item & it : parse_grounding(page)) {
+                const std::string m = page.substr(it.begin, it.end - it.begin);
+                (py_strip(it.label) == "image" || m.find(REF_IMAGE) != std::string::npos ? image : other).push_back(m);
+            }
+            for (const std::string & m : image) replace_all(page, m, "");
+            for (const std::string & m : other) {
+                replace_all(page, m, "");
+                replace_all(page, "\\coloneqq", ":=");
+                replace_all(page, "\\eqqcolon", "=:");
+            }
+        }
+        out += (n ? "\n<PAGE>\n" : "<PAGE>\n") + page;
+    }
+    return n ? out : "<PAGE>\n";
 }
 
 } // namespace eng

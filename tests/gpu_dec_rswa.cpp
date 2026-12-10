@@ -1,7 +1,7 @@
 // The sliding window of Unlimited-OCR. The keys a position attends to, read off the computation: NaN in a key or
 // value reaches exactly the queries that use it. One pass over prompt + generated tokens and real decoding against
 // the HF dumps of two pages. The ring cache: every decode step against that pass, bit for bit, and a sequence that
-// runs to the end of the context.
+// runs to the end of the context. A document longer than the cache a decoder opened with.
 #include "dec.h"
 #include "guard.h"
 #include "npy.h"
@@ -519,7 +519,61 @@ int main(int argc, char ** argv) {
         dec_close(line);
     }
 
-    // ---- 7. speed
+    // ---- 7. a document of 20 pages (the HF features of one page, 5,465 positions) on a cache opened for one page:
+    // it grows. The first pages alone give the bits of the document's first rows, decode steps those of one pass.
+    {
+        const size_t n_pages = 20, n_first = 3, P = 273 * n_pages + 5, n_steps = 4;
+        npy_array feat;
+        CHECK(npy_load(goldens + "/unl-doc2/proj_out.npy", feat) && feat.count() == 256 * c);
+        if (test_failures) return test_result("gpu_dec_rswa");
+        std::vector<float> all(n_pages * feat.count());
+        for (size_t i = 0; i < n_pages; i++) memcpy(&all[i * feat.count()], feat.data.data(), feat.count() * 4);
+        const gbuf global = gpu_alloc(g, dec_rows(n_pages * 256) * c * 4);
+        gpu_write(g, global, all.data(), all.size() * 4);
+        std::vector<std::vector<int32_t>> texts(n_pages + 1);
+        texts.back() = { 37460, 4366, 76466, 16 };   // "Multi page parsing."
+        view_layout v;
+        v.image_size = 1024; v.crop = false;
+        prompt_plan doc;
+        CHECK(build_prompt(0, image_token, texts, std::vector<view_layout>(n_pages, v), doc, err) && doc.ids.size() == P);
+        prompt_plan head = doc;
+        head.ids.resize(1 + 273 * n_first);
+        head.slots.resize(head.ids.size());
+
+        const size_t n_open = 4192;   // what the engine opens this model with
+        decoder * d = open(n_open, true);
+        std::vector<float> part(head.ids.size() * c), full(P * c);
+        CHECK(dec_prefill(d, head, global, {}, err));
+        gpu_read(g, dec_hidden(d, n_layer - 1), part.data(), part.size() * 4);
+        CHECK(!dec_prefill(d, doc, global, {}, err));
+        dec_grow(d, (uint32_t) (P + W));
+        CHECK(dec_prefill(d, doc, global, {}, err));
+        CHECK_EQ(dec_n_max(d), n_seq);
+        gpu_read(g, dec_hidden(d, n_layer - 1), full.data(), full.size() * 4);
+        const bool same_rows = memcmp(part.data(), full.data(), part.size() * 4) == 0;
+        CHECK(same_rows);
+        prompt_plan forced = doc;
+        std::vector<uint64_t> hash;
+        for (size_t i = 0; i < n_steps; i++) {
+            const int32_t id = dec_next(d, nullptr, 0);
+            gpu_read(g, dec_logits(d), logits.data(), n_vocab * 4);
+            hash.push_back(fnv(logits.data(), n_vocab));
+            if (i + 1 < n_steps) { forced.ids.push_back(id); forced.slots.push_back({ SLOT_TOKEN, id }); }
+        }
+        dec_close(d);
+
+        decoder * line = open(P + n_steps, true);
+        size_t same = 0;
+        CHECK(dec_prefill_forced(line, forced, global, {}, (uint32_t) P, err));
+        head_rows(g, line, forced.ids.size(), P - 1, n_steps, [&](size_t r, const float * x) { same += fnv(x, n_vocab) == hash[r]; });
+        printf("a document of %zu pages, %zu positions, on a cache opened with %zu that grew to %zu: the rows of its first %zu pages alone %s;\n"
+               "  step logits bit-identical to one pass on %zu of %zu\n", n_pages, P, n_open, P + W, n_first, same_rows ? "the same bits" : "OTHER bits", same, n_steps);
+        CHECK_EQ(same, n_steps);
+        dec_close(line);
+        gpu_free(g, global);
+    }
+
+    // ---- 8. speed
     for (const page & p : pages) {
         const size_t P = p.prompt.size(), G = p.gen.size();
         const int reps = 10, runs = 3;

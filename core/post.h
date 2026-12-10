@@ -23,4 +23,9 @@ std::vector<ground_item> parse_grounding(std::string_view text);
 // The text without its <|ref|>..<|/ref|> and <|det|>..<|/det|> spans, which is what the eval scores
 std::string strip_grounding(std::string_view text);
 
+// The text Unlimited-OCR's infer_multi() returns with save_results, without the pictures it saves and links: the
+// pages after each <PAGE>, stripped, each after a line "<PAGE>". The first n_pages lose their box markup, and
+// \coloneqq and \eqqcolon become := and =: where a page has markup other than a picture's.
+std::string plain_pages(std::string_view text, size_t n_pages);
+
 } // namespace eng

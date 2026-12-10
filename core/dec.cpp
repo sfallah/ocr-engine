@@ -506,6 +506,19 @@ uint32_t dec_n_max(const decoder * d) { return d->n_end; }
 
 void dec_reserve(decoder * d, uint32_t n) { reserve(d, std::min(n, d->n_ctx)); }
 
+void dec_grow(decoder * d, uint32_t n_ctx) {
+    n_ctx = std::min(n_ctx, d->n_seq);
+    if (n_ctx <= d->n_ctx) return;
+    gpu_free(d->g, d->kc);
+    gpu_free(d->g, d->vc);
+    d->n_ctx = n_ctx;
+    const size_t cache_bytes = (size_t) d->n_layer * dec_rows(n_ctx) * d->n_embd * (d->kv16 ? 2 : 4);
+    d->kc = gpu_alloc(d->g, cache_bytes);
+    d->vc = gpu_alloc(d->g, cache_bytes);
+    d->n_pos = d->n_ref = d->n_end = 0;
+    d->pending = -1;
+}
+
 bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, std::string & err) {
     return dec_prefill_forced(d, plan, global, tiles, (uint32_t) plan.slots.size(), err);
 }

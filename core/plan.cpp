@@ -118,12 +118,22 @@ bool build_prompt(const tokenizer & tok, std::string_view prompt, const view_lay
         if (at != std::string_view::npos) { err = "the prompt has an image marker but there is no image"; return false; }
         return build_prompt(tok.bos(), -1, {}, tok.encode(prompt, false, true), nullptr, out, err);
     }
+    return build_prompt(tok, prompt, std::vector<view_layout>{ *v }, out, err);
+}
+
+bool build_prompt(const tokenizer & tok, std::string_view prompt, const std::vector<view_layout> & pages, prompt_plan & out, std::string & err) {
+    static const std::string_view marker = "<image>";
+    prompt = py_strip(prompt);
+    const size_t at = prompt.find(marker);
     if (at == std::string_view::npos || prompt.find(marker, at + marker.size()) != std::string_view::npos) {
         err = "the prompt must hold <image> exactly once";
         return false;
     }
-    return build_prompt(tok.bos(), tok.token_id(marker), tok.encode(prompt.substr(0, at), false, true),
-                        tok.encode(prompt.substr(at + marker.size()), false, true), v, out, err);
+    if (pages.empty()) { err = "no pages"; return false; }
+    std::vector<std::vector<int32_t>> texts(pages.size() + 1);
+    texts.front() = tok.encode(prompt.substr(0, at), false, true);
+    texts.back() = tok.encode(prompt.substr(at + marker.size()), false, true);
+    return build_prompt(tok.bos(), tok.token_id(marker), texts, pages, out, err);
 }
 
 std::vector<view_layout> page_views(const std::vector<std::pair<int, int>> & sizes, page_mode mode, int max_tiles) {

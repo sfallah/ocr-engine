@@ -1,6 +1,8 @@
 """Oracle for the layout markup: re_match() of the release (modeling_unlimitedocr.py, the same in DeepSeek-OCR) for
 the items, the eval's GROUNDING_TAG_RE for the stripped text. Texts: real outputs found under the goldens directory
 plus seeded strings built from the pieces that matter.
+Also the text infer_multi() of Unlimited-OCR returns with save_results (pages.bin), checked here against the
+release's own result.md of real runs: <goldens dir>/post-pages/<name>.txt (the model's text) and <name>.result.md.
 usage: dump_post_goldens.py <goldens dir>"""
 import ast, glob, os, random, re, struct, sys
 
@@ -32,6 +34,37 @@ def items(text):
     return out
 
 
+def pages_text(outputs, n_images, links):
+    # infer_multi(), modeling_unlimitedocr.py:1262-1290, without the files. links False: no line for a picture
+    pages = outputs.split('<PAGE>')[1:]
+    processed_pages = []
+    for page_idx, page_output in enumerate(pages):
+        page_output = page_output.strip()
+        if page_idx >= n_images:
+            processed_pages.append(page_output)
+            continue
+        matches = re.findall(REF_PATTERN, page_output, re.DOTALL)
+        for full_match, label, box in re.findall(DET_PATTERN, page_output, re.DOTALL):
+            matches.append((full_match, label, box))
+        image = [m[0] for m in matches if m[1].strip() == 'image' or '<|ref|>image<|/ref|>' in m[0]]
+        other = [m[0] for m in matches if not (m[1].strip() == 'image' or '<|ref|>image<|/ref|>' in m[0])]
+        for idx, m in enumerate(image):
+            page_output = page_output.replace(m, f'![](images/page_{page_idx}_{idx}.jpg)\n' if links else '')
+        for m in other:
+            page_output = page_output.replace(m, '').replace('\\coloneqq', ':=').replace('\\eqqcolon', '=:')
+        processed_pages.append(page_output)
+    return '<PAGE>\n' + '\n<PAGE>\n'.join(processed_pages)
+
+
+def fuzz_pages(rng):
+    pieces = ['<PAGE>', '<PAGE>', '\n<PAGE>', '<PAGE>\n', '<|det|>image [1, 2, 3, 4]<|/det|>', '<|det|>image [1, 2, 3, 4]<|/det|>\n', '<|det|> image [5, 6, 7, 8] <|/det|>',
+              '<|ref|>image<|/ref|><|det|>[[1, 2, 3, 4]]<|/det|>', '<|ref|> image <|/ref|><|det|>[[1, 2, 3, 4]]<|/det|>', '<|det|>text [1, 2, 3, 4]<|/det|>',
+              '<|det|>image_caption [1, 2, 3, 4]<|/det|>Figure 1', '<|det|>title [9, 9, 99, 99]<|/det|>Title', '<|ref|>x<|/ref|><|det|>[[1, 2, 3, 4]]<|/det|>',
+              '<|det|>equation [1, 2, 3, 4]<|/det|>\\[a \\coloneqq b\\]', 'c \\eqqcolon d', '\\coloneqq', '<|det|>t [1, 2, 3]<|/det|>', '<|det|>', '<|/det|>',
+              'Some text. ', '\n', '\n\n', ' ', '\u00a0', '\t', '<PAGE', 'PAGE>', '<table><tr><td>1</td></tr></table>', '![](images/page_0_0.jpg)']
+    return ''.join(rng.choice(pieces) for _ in range(rng.randrange(0, 16))), rng.randrange(0, 5)
+
+
 def fuzz(rng):
     pieces = ['<|ref|>', '<|/ref|>', '<|det|>', '<|/det|>', '<|ref|>title<|/ref|><|det|>[[1, 2, 3, 4]]<|/det|>', '<|det|>table [66, 49, 482, 235]<|/det|>',
               '<|det|>text[1,2,3,4]<|/det|>', '<|det|> image  [ 0 , 0 , 999 , 999 ] \n<|/det|>', '<|det|>a-b_c [1, 2, 3, 4]<|/det|>', '<|det|>7up [1, 2, 3, 4]<|/det|>',
@@ -49,7 +82,7 @@ def main():
     texts = []
     for path in sorted(glob.glob(os.path.join(out, '*.txt')) + glob.glob(os.path.join(root, '*', 'generated_text.txt'))):
         texts.append(open(path, encoding='utf-8').read())
-    n_real = len(texts)
+    n_real = n_real_texts = len(texts)
     rng = random.Random(11)
     texts += [fuzz(rng) for _ in range(4000)]
     n_items = 0
@@ -68,6 +101,26 @@ def main():
                 put(label); put(box_text)
                 f.write(struct.pack(f'<i{len(box)}i2i', len(box), *box, begin, end))
     print(f'{len(texts)} texts ({n_real} real outputs), {n_items} items -> {out}/cases.bin')
+
+    docs = []
+    for path in sorted(glob.glob(os.path.join(root, 'post-pages', '*.txt'))):
+        text = open(path, encoding='utf-8').read()
+        md = open(path[:-4] + '.result.md', encoding='utf-8').read()
+        n = text.count('<PAGE>')
+        assert pages_text(text, n, True) == md, f'{path}: not the result.md of the release'
+        docs += [(text, n), (text, n - 1), (text, 0)]
+    n_real = len(docs)
+    docs += [(t, n) for t, n in ((t, t.count('<PAGE>')) for t in texts[:n_real_texts]) if n]
+    rng = random.Random(12)
+    docs += [fuzz_pages(rng) for _ in range(3000)]
+    with open(os.path.join(out, 'pages.bin'), 'wb') as f:
+        f.write(struct.pack('<i', len(docs)))
+        for t, n in docs:
+            for s in (t, pages_text(t, n, False)):
+                b = s.encode('utf-8')
+                f.write(struct.pack('<i', len(b)) + b)
+            f.write(struct.pack('<i', n))
+    print(f'{len(docs)} documents ({n_real // 3} with the result.md of the release) -> {out}/pages.bin')
 
 
 if __name__ == '__main__':

@@ -29,6 +29,8 @@ struct engine {
     enc_qwen  qwen;
     decoder * dec = nullptr;
     uint32_t  n_ctx = 0;
+    bool      grows = false;                  // n_ctx follows the document, up to the model's context
+    gbuf      feat;                           // the global views' features of the last run
     bool      dash = false;                   // Unlimited-OCR-2: routed attention, several pages
     int32_t   page_id = -1;
     gbuf      doc_global, doc_tiles;          // the features of a document's pages
@@ -74,6 +76,7 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
         // a page of n tiles in one column has 110 n tile positions; the global view and its separator add 273.
         // DeepSeek-OCR-2: 144 a tile and 257.
         const uint32_t n_prompt = (e->v2 ? 144 * e->max_tiles + 257 : 110 * e->max_tiles + 273) + max_text;
+        e->grows = n_ctx == 0 && e->window;
         if (n_ctx == 0) n_ctx = (n_prompt + (e->window ? e->window : e->ctx_len) + 15) / 16 * 16;
         e->n_ctx = n_ctx;
     }
@@ -111,7 +114,9 @@ ocr_params engine_defaults(const engine * e) {
         p.max_page_tokens = 20000;
     } else if (e->window) {   // the sequence limit of the decoder is the context length, as HF's max_length
         p.prompt = "<image>document parsing.";
+        p.prompt_pages = "<image>Multi page parsing.";
         p.guard.window = 128;
+        p.guard_window_pages = 1024;
     } else {
         p.max_new_tokens = (int) e->ctx_len;   // HF's max_new_tokens
     }
@@ -134,7 +139,17 @@ void engine_close(engine * e) {
 
 bool engine_orient(const engine * e) { return !e->dash; }
 
+std::vector<float> engine_features(engine * e, size_t rows) {
+    if (!e->feat.id) return {};
+    std::vector<float> f(rows * dec_n_embd(e->dec));
+    gpu_read(e->g, e->feat, f.data(), f.size() * 4);
+    return f;
+}
+
+static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err);
+
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
+    e->feat = {};
     if (e->dash) return engine_ocr_pages(e, { img }, p, out, err);
     out = ocr_result();
     double t0 = now_ms();
@@ -179,8 +194,13 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
     if (!image.id) return false;
     gpu_sync(e->g);
     out.encode_ms = now_ms() - t0;
+    return generate(e, plan, image, tiles, p, out, err);
+}
 
-    t0 = now_ms();
+// the prompt through the decoder, then the most likely token the guard allows, up to the end token
+static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err) {
+    e->feat = image;
+    double t0 = now_ms();
     if (!dec_prefill(e->dec, plan, image, tiles, err)) return false;
     gpu_sync(e->g);
     out.prefill_ms = now_ms() - t0;
@@ -212,8 +232,58 @@ static void grow(gpu * g, gbuf & buf, size_t & cap, size_t bytes) {
     buf = gpu_alloc(g, cap);
 }
 
+// Unlimited-OCR, the pages of a document as the release's infer_multi() reads them: a 1024 view a page, each through
+// the towers on its own, all at the one <image> of the prompt
+static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
+    out = ocr_result();
+    if (p.pages == PAGES_TILES) { err = "the pages of a document get one view each, tiles are for a single page"; return false; }
+    double t0 = now_ms();
+    const size_t n = pages.size(), c = dec_n_embd(e->dec), ng = 256;
+    prompt_plan plan;
+    if (!build_prompt(e->tok, p.prompt_pages.empty() ? p.prompt : p.prompt_pages, std::vector<view_layout>(n, { 1024, 1024, false }), plan, err)) return false;
+    out.n_prompt = (int) plan.ids.size();
+    // the cache holds the prompt and the window
+    const size_t rows = plan.ids.size() + e->window;
+    if (rows > e->n_ctx && e->grows && rows <= e->ctx_len) {
+        e->n_ctx = (uint32_t) std::min<size_t>(dec_rows(rows), e->ctx_len);
+        dec_grow(e->dec, e->n_ctx);
+    }
+    if (rows > e->n_ctx) {
+        err = "the document has " + std::to_string(plan.ids.size()) + " prompt positions and needs " + std::to_string(rows) + ", the context holds " +
+              std::to_string(e->grows ? e->ctx_len : e->n_ctx);
+        return false;
+    }
+    dec_reserve(e->dec, (uint32_t) plan.ids.size());
+    out.preprocess_ms = now_ms() - t0;
+
+    std::vector<float> glob(n * ng * c);
+    for (size_t i = 0; i < n; i++) {
+        t0 = now_ms();
+        image_views v;
+        if (!image_preprocess(pages[i], { 1024, 1024, false }, v, err, e->min_tiles, e->max_tiles, e->tile)) return false;
+        out.preprocess_ms += now_ms() - t0;
+        t0 = now_ms();
+        gpu_write(e->g, e->pixels, v.global.data(), v.global.size() * 4);
+        const gbuf feat = enc_sam_run(e->sam, e->pixels, 1024, 1, err);
+        const gbuf image = feat.id ? enc_clip_run(e->clip, feat, (uint32_t) ng, 1, err) : gbuf();
+        if (!image.id) return false;
+        gpu_read(e->g, image, &glob[i * ng * c], ng * c * 4);
+        out.encode_ms += now_ms() - t0;
+    }
+    t0 = now_ms();
+    grow(e->g, e->doc_global, e->doc_global_bytes, dec_rows(n * ng) * c * 4);
+    gpu_write(e->g, e->doc_global, glob.data(), glob.size() * 4);
+    out.encode_ms += now_ms() - t0;
+
+    ocr_params q = p;
+    if (p.guard_window_pages > 0) q.guard.window = p.guard_window_pages;
+    return generate(e, plan, e->doc_global, {}, q, out, err);
+}
+
 bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
+    e->feat = {};
     if (!e->dash) {
+        if (pages.size() > 1 && e->window) return ocr_document(e, pages, p, out, err);
         if (pages.size() != 1) { err = "the model reads one page at a time"; return false; }
         return engine_ocr(e, pages[0], p, out, err);
     }

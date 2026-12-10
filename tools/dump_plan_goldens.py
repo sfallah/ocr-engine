@@ -1,5 +1,6 @@
 """Oracle for the prompt layout. The id construction is copied from infer() and the feature assembly from
 forward() in modeling_deepseekocr.py; the assembly runs on (kind, index) pairs instead of feature vectors.
+Documents of several pages (pages.bin): infer_multi() and the forward() branch without tiles of modeling_unlimitedocr.py.
 usage: dump_plan_goldens.py <goldens dir>"""
 import math, os, random, struct, sys
 import torch
@@ -68,6 +69,51 @@ def hf_features(n_global, n_local, crop_shape, has_tiles):
     return torch.cat([local_features, global_features, view_seperator[None, :]], dim=0)
 
 
+def hf_ids_multi(text_before, text_after, image_size, n_images):
+    # from UnlimitedOCRForCausalLM.infer_multi()
+    patch_size = 16
+    downsample_ratio = 4
+    image_token_id = IMG
+    images_seq_mask = []
+    tokenized_str = []
+    num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
+    tokenized_sep = list(text_before)
+    tokenized_str += tokenized_sep
+    images_seq_mask += [False] * len(tokenized_sep)
+    for idx in range(n_images):
+        tokenized_image = ([image_token_id] * num_queries + [image_token_id]) * num_queries
+        tokenized_image += [image_token_id]  # separator token between images
+        tokenized_str += tokenized_image
+        images_seq_mask += [True] * len(tokenized_image)
+    tokenized_sep = list(text_after)
+    tokenized_str += tokenized_sep
+    images_seq_mask += [False] * len(tokenized_sep)
+    bos_id = 0
+    tokenized_str = [bos_id] + tokenized_str
+    images_seq_mask = [False] + images_seq_mask
+    return tokenized_str, images_seq_mask
+
+
+def hf_features_multi(n_global, num_imgs):
+    # from UnlimitedOCRModel.forward(), the branch without tiles; feature j of image i is coded i * n_global^2 + j
+    image_newline = torch.tensor([K_NEWLINE, 0.0])
+    view_seperator = torch.tensor([K_SEP, 0.0])
+    image_ori = coded(K_GLOBAL, num_imgs * n_global * n_global).view(num_imgs, n_global * n_global, 2)
+    images_in_this_batch = []
+    for img_idx in range(num_imgs):
+        global_features = image_ori[img_idx:img_idx+1]
+        _, hw, n_dim = global_features.shape
+        h = w = int(hw ** 0.5)
+        global_features = global_features.view(h, w, n_dim)
+        global_features = torch.cat(
+            [global_features, image_newline[None, None, :].expand(h, 1, n_dim)], dim=1
+        )
+        global_features = global_features.view(-1, n_dim)
+        global_local_features = torch.cat([global_features, view_seperator[None, :]], dim=0)
+        images_in_this_batch.append(global_local_features)
+    return torch.cat(images_in_this_batch, dim=0)
+
+
 def main():
     out = os.path.join(sys.argv[1], 'plan')
     os.makedirs(out, exist_ok=True)
@@ -97,6 +143,30 @@ def main():
             f.write(bytes(k for k, _ in slots))
             f.write(struct.pack(f'<{len(slots)}i', *[i for _, i in slots]))
     print(f'{len(cases)} cases -> {out}/cases.bin')
+
+    # documents: one 1024 view a page, all pages where the prompt's one <image> stands
+    rng = random.Random(2)
+    docs = []
+    for n in (1, 2, 3, 5, 15, 40):
+        for _ in range(3):
+            before = [rng.randrange(1, 100000) for _ in range(rng.choice([0, 0, 1, 5]))]
+            after = [rng.randrange(1, 100000) for _ in range(rng.choice([0, 1, 4, 12]))]
+            ids, mask = hf_ids_multi(before, after, 1024, n)
+            feats = hf_features_multi(math.ceil((1024 // 16) / 4), n)
+            assert feats.shape[0] == sum(mask)
+            it = iter(feats.tolist())
+            slots = [tuple(int(v) for v in next(it)) if m else (K_TOKEN, i) for i, m in zip(ids, mask)]
+            docs.append((1024, n, before, after, ids, mask, slots))
+    with open(os.path.join(out, 'pages.bin'), 'wb') as f:
+        f.write(struct.pack('<i', len(docs)))
+        for image, n, before, after, ids, mask, slots in docs:
+            f.write(struct.pack('<2i', image, n))
+            for t in (before, after, ids):
+                f.write(struct.pack(f'<i{len(t)}i', len(t), *t))
+            f.write(bytes(int(m) for m in mask))
+            f.write(bytes(k for k, _ in slots))
+            f.write(struct.pack(f'<{len(slots)}i', *[i for _, i in slots]))
+    print(f'{len(docs)} documents -> {out}/pages.bin')
 
 
 if __name__ == '__main__':

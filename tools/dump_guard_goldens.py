@@ -113,6 +113,21 @@ def main():
             white = set(rng.sample(range(vocab), rng.randrange(0, min(vocab, 4))))
             ban = banned_of(WindowedNoRepeat(n, window, white)(hist, scores[0]))
             cases.append((n, window, sorted(white), hist, ban))
+    # Unlimited-OCR as it runs: 35-grams over prompt + output, window 128 for a page and 1024 for a document. The
+    # history ends with the first 34 tokens of a 35-gram that starts `back` tokens before its end: banned if that start
+    # is inside the window.
+    rng = random.Random(8)
+    for pages, window, backs in ((1, 128, (69, 127, 128, 129, 400)), (2, 1024, (69, 200, 1023, 1024, 1025, 1500)),
+                                 (15, 1024, (69, 1023, 1024, 1025, 3000))):
+        prompt = [0] + [299] * (273 * pages) + [rng.randrange(1, 299) for _ in range(4)]
+        for length in (0, 40, 600, 2000):
+            for back in backs:
+                seg = [rng.randrange(1, 299) for _ in range(35)]
+                hist = prompt + [rng.randrange(1, 299) for _ in range(length)]
+                hist += seg + [rng.randrange(1, 299) for _ in range(back - 69)] + seg[:34]
+                ban = banned_of(SlidingWindowNoRepeatNgramProcessor(35, window)(torch.tensor([hist], dtype=torch.long), torch.zeros(1, 300)))
+                assert (seg[34] in ban) == (back <= window)
+                cases.append((35, window, [], hist, ban))
     with open(os.path.join(out, 'cases.bin'), 'wb') as f:
         f.write(struct.pack('<i', len(cases)))
         for n, window, white, hist, ban in cases:

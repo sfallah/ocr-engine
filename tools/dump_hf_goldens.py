@@ -37,10 +37,15 @@ rule as an attention mask, so its states are the ones generation had; three more
 guards with its own n-gram processor here; pass 2 keeps it and notes every step it banned something.
 Manifest sections: attention, guard.
 
+Unlimited-OCR, several pages (--pages): pass 1 is infer_multi() with the model card's arguments, one 1024 view a
+page and no tiles. forward() runs the towers once per page; the first page keeps the single-view stage names, a later
+page i adds page<i>_sam_net3_out and page<i>_proj_out only. pixels and pixels_u8 hold all pages.
+
     dump_hf_goldens.py --out v1-test1-view         # dump, CUDA, about 85 s and 0.94 GB
     dump_hf_goldens.py --image test-multi-grid.jpg --out v1-grid     # 2x3 tiles, about 80 s and 1.9 GB
     dump_hf_goldens.py --model unlimited-ocr --out unl-test1
     dump_hf_goldens.py --model unlimited-ocr --image paper-tables.png --stage-tiles 2 --detail-tiles -1 --out unl-tables
+    dump_hf_goldens.py --model unlimited-ocr --pages p1.png p2.png --out unl-doc2
     dump_hf_goldens.py --model deepseek-ocr-2 --out v2-test1-view
     dump_hf_goldens.py --model deepseek-ocr-2 --image test-1-positive.png --out v2-positive-tiles
     dump_hf_goldens.py --diff dirA dirB            # compare two dumps by sha256
@@ -77,7 +82,13 @@ MODELS = {
     "deepseek-ocr": {"repo": "deepseek-ai/DeepSeek-OCR", "code": "modeling_deepseekocr.py", "prompt": "<image>\nFree OCR. ",
                      "infer": {}, "guard": "none", "max_new_tokens": 2048},
     "unlimited-ocr": {"repo": "baidu/Unlimited-OCR", "code": "modeling_unlimitedocr.py", "prompt": "<image>document parsing.",
-                      "infer": {"no_repeat_ngram_size": 35, "ngram_window": 128}, "guard": "release", "max_new_tokens": 0},
+                      "infer": {"no_repeat_ngram_size": 35, "ngram_window": 128}, "guard": "release", "max_new_tokens": 0,
+                      # infer_multi() as the model card calls it
+                      "prompt_pages": "<image>Multi page parsing.",
+                      "infer_pages": {"image_size": 1024, "max_length": 32768, "no_repeat_ngram_size": 35, "ngram_window": 1024},
+                      # generation_config.json (in the repo since 8249d20b) makes transformers 4.57.1 ban 35-grams over the
+                      # whole sequence and count max_new_tokens. The reference is the model card's rule: these are not applied.
+                      "generation_config": {"no_repeat_ngram_size": 0, "max_new_tokens": None}},
     "deepseek-ocr-2": {"repo": "deepseek-ai/DeepSeek-OCR-2", "code": "modeling_deepseekocr2.py", "encoder": "deepencoderv2.py",
                        "prompt": "<image>\nFree OCR. ", "infer": {}, "guard": "none", "max_new_tokens": 2048, "image_size": 768},
 }
@@ -169,10 +180,14 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0, detail
     tower = "qwen" if qwen is not None else "clip"
     sam, clip, proj = core.sam_model, qwen if qwen is not None else core.vision_model, core.projector
     enc_mod = sys.modules[type(sam).__module__]
-    st = {"blk": None, "gate": None, "pfx": "", "n": 1, "calls": [], "interp": []}
+    st = {"blk": None, "gate": None, "pfx": "", "n": 1, "calls": [], "interp": [], "page": 0}
     undo = []
 
     def put(name, t, detail=False):
+        if st["page"]:   # a later page of infer_multi(): the outputs of its towers only
+            if name in ALL_TILES:
+                rec.put(f"page{st['page']}_{name}", t)
+            return
         keep = (detail_tiles if detail else 0 if name in ALL_TILES else stage_tiles) if st["pfx"] else 0
         if keep < 0:
             return
@@ -201,17 +216,23 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0, detail
 
     def core_post(_m, _args, _kwargs, _out):
         seq = ["sam", tower, "proj"]
-        assert st["calls"] in ([], seq, ["tile_" + x for x in seq] + seq), f"vision calls: {st['calls']}"
+        pages = len(st["ori"]) if "ori" in st else 1
+        assert st["calls"] in ([], seq * pages, ["tile_" + x for x in seq] + seq), f"vision calls: {st['calls']}"
 
     # Unlimited-OCR hands a single view on as the slice image_ori[0:1]: the same memory, another tensor object
     def same(a, b):
         return a.data_ptr() == b.data_ptr() and a.shape == b.shape
 
+    # infer_multi() hands the pages on one by one, as the slices image_ori[i:i+1]
+    def page_of(x):
+        return next((i for i in range(len(st["ori"])) if same(x, st["ori"][i:i + 1])), None)
+
     def enter(what):
         def h(_m, inp):
             if what in ("sam", "clip"):
-                assert same(inp[0], st["tiles"]) or same(inp[0], st["ori"]), f"{what}: neither the tile batch nor the global view"
-                st["pfx"] = "tile_" if same(inp[0], st["tiles"]) else ""
+                tile, page = same(inp[0], st["tiles"]), page_of(inp[0])
+                assert tile or page is not None, f"{what}: neither the tile batch nor a global view"
+                st["pfx"], st["page"] = "tile_" if tile else "", 0 if tile else page
                 st["n"], st["g"] = inp[0].shape[0], inp[0].shape[-1] // 64
                 assert st["n"] == (st["grid"] if st["pfx"] else 1), f"{st['pfx']}{what}: batch {st['n']}"
                 assert what == "sam" or inp[1] is st["sam_out"], "clip: patch_embeds are not this view's SAM output"
@@ -397,7 +418,7 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0, detail
     return lambda: [u() for u in undo]
 
 
-def load(model_dir, dtype):
+def load(model_dir, dtype, generation_config=None):
     import torch
     from transformers import AutoModel, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
@@ -406,6 +427,8 @@ def load(model_dir, dtype):
         str(model_dir), trust_remote_code=True, use_safetensors=True,
         attn_implementation="eager", torch_dtype=dtype,
     ).eval().cuda()
+    for key, value in (generation_config or {}).items():
+        setattr(model.generation_config, key, value)
     return tok, model
 
 
@@ -471,6 +494,7 @@ AXES = [
     ("pixels_tiles", "[T,3,640,640] float32 RGB, ToTensor then Normalize(mean 0.5, std 0.5); input of sam_model in the tile call"),
     ("images_spatial_crop", "[1,2] int64: (columns, rows) of the tile grid, as infer() hands it to generate()"),
     ("pixels", "NCHW float32 RGB, ToTensor then Normalize(mean 0.5, std 0.5); input of sam_model"),
+    ("page", "[1,..]: the stage of that name for a later page of a document (--pages), page 0 has the plain name"),
     ("sam_patch_embed", "NHWC [B,64,64,768], conv output permuted by PatchEmbed, before pos_embed"),
     ("_attn_in", "NHWC; window blocks: [B*n_win,14,14,768] after norm1 + zero pad to 70x70, windows row-major"),
     ("_qkv_out", "[..,H,W,2304]; last axis = (q|k|v) x 12 heads x 64, q first"),
@@ -572,7 +596,7 @@ def dump(args):
     notes = {}
 
     # ---------------- pass 1: release regime, through the real infer() ----------------
-    tok, model = load(args.model_dir, torch.bfloat16)
+    tok, model = load(args.model_dir, torch.bfloat16, spec.get("generation_config"))
     mm = sys.modules[type(model).__module__]
     rec = Recorder()
     detail_layers = [int(x) for x in args.detail_layers.split(",") if x != ""]
@@ -601,12 +625,17 @@ def dump(args):
     mm.BasicImageTransform.__call__ = tf_spy
     rec.on = "release"
     t0 = time.time()
+    infer_kwargs = spec["infer_pages"] if args.pages else spec["infer"]
     with tempfile.TemporaryDirectory() as tmp:
-        release_text = model.infer(
-            tok, prompt=args.prompt, image_file=str(args.image), output_path=tmp,
-            base_size=args.base_size, image_size=args.image_size, crop_mode=not args.no_crop_mode, eval_mode=True,
-            **spec["infer"],
-        ).strip()
+        if args.pages:
+            release_text = model.infer_multi(tok, prompt=args.prompt, image_files=[str(p) for p in args.pages],
+                                             output_path=tmp, **infer_kwargs)[0]
+        else:
+            release_text = model.infer(
+                tok, prompt=args.prompt, image_file=str(args.image), output_path=tmp,
+                base_size=args.base_size, image_size=args.image_size, crop_mode=not args.no_crop_mode, eval_mode=True,
+                **infer_kwargs,
+            ).strip()
     notes["release_infer_s"] = round(time.time() - t0, 1)
     rec.on = None
     del model.generate
@@ -622,7 +651,7 @@ def dump(args):
     ori32 = torch.stack([y for _, y in tf_out[:n_ori]])
     crop32 = torch.stack([y for _, y in tf_out[n_ori:]]) if len(tf_out) > n_ori else torch.zeros(crop_rel.shape)
     assert ori32.dtype == torch.float32 and crop32.dtype == torch.float32
-    assert torch.equal(ori32.to(torch.bfloat16), ori_rel.cpu()) and torch.equal(crop32.to(torch.bfloat16), crop_rel.cpu()), \
+    assert torch.equal(ori32.to(torch.bfloat16), ori_rel.cpu()) and torch.equal(crop32.to(crop_rel.dtype), crop_rel.cpu()), \
         "float32 pixels do not round to the bf16 pixels infer() used"
     gen_kwargs = {kk: v for kk, v in k.items() if kk not in ("images", "images_seq_mask", "images_spatial_crop")}
 
@@ -663,7 +692,7 @@ def dump(args):
         torch.backends.cudnn.benchmark = False
         torch.use_deterministic_algorithms(True, warn_only=True)
 
-    tok, model = load(args.model_dir, torch.float32)
+    tok, model = load(args.model_dir, torch.float32, spec.get("generation_config"))
     rec = Recorder()
     install_hooks(model, rec, detail, args.detail_tiles, args.stage_tiles, detail_layers)
     assert all(p.dtype == torch.float32 for p in model.parameters())
@@ -684,7 +713,13 @@ def dump(args):
     spies = [GuardSpy(p, rec, n_prompt) for p in guard.get("logits_processor", [])]
     if spies:
         guard["logits_processor"] = spies
-    kept, other = (guard, {}) if args.guard == "release" else ({}, guard)
+    # generate() also takes what generation_config.json of the folder asks for; plain greedy says so
+    greedy = {"no_repeat_ngram_size": 0}
+    gc_file = Path(args.model_dir) / "generation_config.json"
+    notes["generation_config"] = {"file": json.loads(gc_file.read_text()) if gc_file.exists() else None,
+                                  "not_applied": spec.get("generation_config", {}),
+                                  "in_effect": {kk: v for kk, v in model.generation_config.to_diff_dict().items() if kk != "transformers_version"}}
+    kept, other = (guard, greedy) if args.guard == "release" else (greedy, guard)
     window = release_config.get("_ring_window")
     if window:
         import hf_window_attention
@@ -699,7 +734,7 @@ def dump(args):
             warnings.simplefilter("always")
             o = model.generate(input_ids_cpu.cuda(), images=images32, images_seq_mask=seq_mask_cpu.cuda(),
                                images_spatial_crop=spatial_crop, output_logits=phase is not None,
-                               return_dict_in_generate=True, **{**kw, **extra})
+                               output_scores=phase is not None, return_dict_in_generate=True, **{**kw, **extra})
         for n, v in held.items():
             setattr(model.config, n, v)
         rec.on = None
@@ -712,6 +747,13 @@ def dump(args):
     gen_ids = o.sequences[0, n_prompt:].cpu()
     n_gen = gen_ids.shape[0]
     inc_logits = torch.cat([x.float().cpu() for x in o.logits], 0)
+    # every ban generate() applied, whichever processor it came from: the scores it chose from against the raw logits
+    applied = []
+    for t, (raw, fin) in enumerate(zip(o.logits, o.scores)):
+        banned = (torch.isneginf(fin[0]) & ~torch.isneginf(raw[0])).nonzero()[:, 0].tolist()
+        if banned:
+            top = int(raw[0].argmax())
+            applied.append({"step": t, "banned": banned, "unbanned_argmax": top, "changed_output": top in banned})
     fp32_text = strip_eos(tok, gen_ids)
     notes["n_prompt"], notes["n_gen"] = n_prompt, n_gen
     notes["hit_max_new_tokens"] = bool(n_gen >= (kw.get("max_new_tokens") or kw["max_length"] - n_prompt))
@@ -726,7 +768,7 @@ def dump(args):
         m = min(len(ids2), n_gen)
         ne = (ids2[:m] != gen_ids[:m]).nonzero()
         notes["release_guard_first_diff"] = {"position": int(ne[0]) if len(ne) else m,
-                                             "n_gen_guarded" if other else "n_gen_unguarded": len(ids2)}
+                                             "n_gen_unguarded" if args.guard == "release" else "n_gen_guarded": len(ids2)}
     del o2
 
     # ---------------- pass 3: teacher-forced full pass, no KV cache ----------------
@@ -806,14 +848,18 @@ def dump(args):
                                                                     window, len(model.model.layers)),
         }
     if spies:
-        events = spies[0].events
+        events = applied
         changed = {e["step"] for e in events if e["changed_output"]}
         off = (arg != gen_ids).nonzero()[:, 0].tolist()
         guarded = {
             "processor": notes["release_guard"]["logits_processor"][0], "in_fp32_generation": args.guard == "release",
-            "step": "index of the generated token being chosen; the processor sees prompt + generated ids so far",
+            "generation_config": notes["generation_config"],
+            "step": "index of the generated token being chosen; a processor sees prompt + generated ids so far",
+            "events_are": "every ban generate() applied: the release's processor and what generation_config asks for",
             "steps_seen": spies[0].calls, "steps_with_a_ban": len(events),
             "steps_where_the_unbanned_argmax_was_banned": len(changed),
+            # the release's processor runs last: a token another processor banned before it is no ban of its own
+            "bans_new_at_the_release_processor": len(spies[0].events),
             "fp32_ids_differ_without_it": notes["release_guard_changes_fp32_ids"], "events": events,
             "teacher_forced_argmax_differs_from_generated_at": off[:256],
             "of_those_not_at_a_changed_step": [t for t in off if t not in changed][:256],
@@ -844,8 +890,12 @@ def dump(args):
         if name in rec.cut:
             files[name]["tiles"] = f"first {rec.cut[name]} of {n_tiles}"
 
-    save("image_decoded_u8", np.asarray(mm.load_image(str(args.image)).convert("RGB")))
-    save("pixels_u8", tf_out[0][0])
+    if args.pages:
+        save("pixels_u8", np.stack([x for x, _ in tf_out]))
+        files["pixels_u8"]["axes"] = "[pages,1024,1024,3] uint8 RGB: the page views handed to ToTensor (after ImageOps.pad)"
+    else:
+        save("image_decoded_u8", np.asarray(mm.load_image(str(args.image)).convert("RGB")))
+        save("pixels_u8", tf_out[0][0])
     save("pixels", ori32.numpy())
     if tiled:
         save("pixels_tiles_u8", np.stack([x for x, _ in tf_out[n_ori:]]))
@@ -866,6 +916,9 @@ def dump(args):
     emb = gen["lm_inputs_embeds"][0]
     newline = int(hasattr(model.model, "image_newline"))   # DeepSeek-OCR-2 has no line ends
     save("image_embeds", emb[seq_mask_cpu[0]].numpy())
+    if args.pages:
+        files["image_embeds"]["axes"] = ("[pages*273,1280] in prompt order, page after page: 16 rows of 16 tokens + "
+                                         "image_newline, then view_seperator")
     if tiled:  # forward() scatters local rows, global rows, separator, in that order
         q, g = math.isqrt(gen["tile_proj_out"].shape[1]), math.isqrt(gen["proj_out"].shape[1])
         n_local = int(seq_mask_cpu.sum()) - g * (g + newline) - 1
@@ -921,13 +974,18 @@ def dump(args):
     code += sorted(p.name for p in Path(args.model_dir).glob("*.safetensors"))
     rev = None
     meta = Path(args.model_dir) / ".cache/huggingface/download/config.json.metadata"
+    pin = Path(args.model_dir) / ".hf_revision"   # a snapshot fetched by hand keeps its revision here
     if meta.exists():
         rev = meta.read_text().split("\n")[0].strip()
+    elif pin.exists():
+        rev = pin.read_text().strip()
     manifest = {
-        "case": {"model": spec["repo"], "image": str(args.image), "image_sha256": sha_file(Path(args.image)),
+        "case": {"model": spec["repo"],
+                 **({"images": [str(p) for p in args.pages], "images_sha256": [sha_file(p) for p in args.pages]} if args.pages else
+                    {"image": str(args.image), "image_sha256": sha_file(Path(args.image))}),
                  "prompt": args.prompt, "base_size": args.base_size, "image_size": args.image_size,
                  "crop_mode": not args.no_crop_mode, "images_spatial_crop": spatial_crop.tolist(),
-                 "guard": args.guard, "max_new_tokens": args.max_new_tokens, **({"infer_kwargs": spec["infer"]} if spec["infer"] else {})},
+                 "guard": args.guard, "max_new_tokens": args.max_new_tokens, **({"infer_kwargs": infer_kwargs} if infer_kwargs else {})},
         "pixels": "load_image (PIL open + exif_transpose) -> convert RGB -> ImageOps.pad(image, (base_size, base_size), "
                   "color=(127,127,127)) [PIL default method BICUBIC, aspect kept, centered] -> ToTensor -> Normalize(0.5, 0.5). "
                   "float32 here; the release casts this tensor to bf16 before the encoder.",
@@ -1036,6 +1094,24 @@ def check(d):
             emb = load("tile_clip_embeddings")   # --stage-tiles: holds the first tiles only
             res["tile_clip_embeddings[:,1:] == tile_sam_net3_out (flattened) + tile_clip_pos_embed[:,1:]"] = \
                 np.array_equal(emb[:, 1:], net3[:len(emb)].reshape(len(emb), net3.shape[1], -1).transpose(0, 2, 1) + load("tile_clip_pos_embed")[:, 1:])
+    if "images" in man["case"]:   # a document: forward() lays the pages out one after the other
+        n = len(man["case"]["images"])
+        nl, sep, ids, mask = load("image_newline"), load("view_seperator"), load("prompt_token_ids"), load("images_seq_mask")
+        seq = []
+        for i in range(n):
+            p = load("proj_out" if i == 0 else f"page{i}_proj_out")[0]
+            g, c = math.isqrt(p.shape[0]), p.shape[1]
+            seq += [np.concatenate([p.reshape(g, g, c), np.broadcast_to(nl, (g, 1, c))], 1).reshape(-1, c), sep[None]]
+        seq, where = np.concatenate(seq), np.nonzero(mask)[0]
+        res.update({
+            "one 1024 view a page": load("pixels").shape == (n, 3, 1024, 1024) == load("pixels_u8").transpose(0, 3, 1, 2).shape,
+            "image sequence rebuilt page after page as rows + image_newline, view_seperator": np.array_equal(seq, load("image_embeds")),
+            "image positions: 273 a page, in one run":
+                len(seq) == 273 * n == int(mask.sum()) == int((ids == 128815).sum()) == where[-1] - where[0] + 1,
+            "lm_inputs_embeds holds the sequence at the image positions": np.array_equal(load("lm_inputs_embeds")[0][mask], seq),
+        })
+        if man["case"]["prompt"] == MODELS["unlimited-ocr"]["prompt_pages"]:
+            res["prompt == BOS, the image positions, 4 text tokens"] = len(ids) == 273 * n + 5 and ids[0] == 0 and where[0] == 1
     if "attention" in man:
         att, ids = man["attention"], load("generated_token_ids")
         n_ref, w = att["n_ref"], att["window"]
@@ -1068,6 +1144,7 @@ if __name__ == "__main__":
     ap.add_argument("--model", choices=list(MODELS), default="deepseek-ocr")
     ap.add_argument("--model-dir", type=Path, help="default: the model's directory under " + str(HF_MODELS))
     ap.add_argument("--image", type=Path, default=IMAGE)
+    ap.add_argument("--pages", type=Path, nargs="+", help="unlimited-ocr: the page images of one document, through infer_multi()")
     ap.add_argument("--prompt", help="default: the eval harness's prompt for the model")
     ap.add_argument("--base-size", type=int, default=1024)
     ap.add_argument("--image-size", type=int, help="side of a tile (default: 640, for deepseek-ocr-2 768)")
@@ -1095,6 +1172,10 @@ if __name__ == "__main__":
     args = ap.parse_args()
     spec = MODELS[args.model]
     args.model_dir = args.model_dir or HF_MODELS / spec["repo"]
+    if args.pages:
+        assert "infer_pages" in spec, "--pages: only unlimited-ocr has infer_multi()"
+        args.prompt = args.prompt or spec["prompt_pages"]
+        args.image_size, args.no_crop_mode = spec["infer_pages"]["image_size"], True
     for name in ("prompt", "guard", "max_new_tokens", "image_size"):
         if getattr(args, name) is None:
             setattr(args, name, spec.get(name, 640))

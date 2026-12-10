@@ -91,11 +91,13 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // the reference pages from their image files, twice each
+    // the reference pages from their image files, twice each; a document's pages separated by commas
     struct page { const char * model, * name, * file; };
     const page pages[] = {
         { "ds", "v1-test1-view", "test-1.jpeg" }, { "ds", "v1-positive-tiles", "test-1-positive.png" }, { "ds", "v1-grid", "test-multi-grid.jpg" },
         { "ds", "v1-webpage", "webpage-tall.png" }, { "unl", "unl-test1", "test-1.jpeg" }, { "unl", "unl-tables", "paper-tables.png" },
+        { "unl", "unl-doc2", "uocr2-paper-p1.png,uocr2-paper-p2.png" }, { "unl", "unl-doc3", "uocr2-paper-p1.png,uocr2-paper-p2.png,uocr2-paper-p3.png" },
+        { "unl", "unl-rep2", "uocr2-paper-p1.png,uocr2-paper-p1.png" }, { "unl", "unl-far3", "uocr2-paper-p1.png,uocr2-paper-p2.png,uocr2-paper-p1.png" },
     };
     engine * e = nullptr;
     std::string cur;
@@ -110,21 +112,27 @@ int main(int argc, char ** argv) {
         }
         ocr_params p = engine_defaults(e);
         if (pg.model == std::string("ds")) { p.prompt = "<image>\nFree OCR. "; p.guard.n = 0; }
-        image_u8 img;
+        std::vector<image_u8> img;
         npy_array want, margin;
-        CHECK(image_load(goldens + "/image/eval/" + pg.file, img, err) && npy_load(goldens + "/" + pg.name + "/generated_token_ids.npy", want));
+        for (size_t at = 0, end; at <= strlen(pg.file); at = end + 1) {
+            end = std::min(std::string(pg.file).find(',', at), strlen(pg.file));
+            img.emplace_back();
+            CHECK(image_load(goldens + "/image/eval/" + std::string(pg.file, at, end - at), img.back(), err));
+        }
+        CHECK(npy_load(goldens + "/" + pg.name + "/generated_token_ids.npy", want));
         const bool have_margin = npy_load(goldens + "/" + pg.name + "/teacher_forced_margin.npy", margin);
         ocr_result a, b;
-        CHECK(engine_ocr(e, img, p, a, err));
+        CHECK(engine_ocr_pages(e, img, p, a, err));
         size_t first = 0;
         while (first < a.ids.size() && first < want.count() && a.ids[first] == want.as<int64_t>()[first]) first++;
         const bool same = first == want.count() && a.ids.size() == want.count();
         // as in gpu_ocr_unl: a difference only where HF's own top two are nearly tied
         CHECK(same || (have_margin && first < margin.count() && margin.as<float>()[first] < 0.01f));
-        CHECK(engine_ocr(e, img, p, b, err) && b.ids == a.ids && b.text == a.text);
+        CHECK(engine_ocr_pages(e, img, p, b, err) && b.ids == a.ids && b.text == a.text);
         const size_t n = b.ids.size();
         printf("f16 cache %-18s %5zu tokens (HF %5zu), %s; decode %.1f tok/s\n", pg.name, n, want.count(),
-               same ? "ids equal to HF" : ("first difference at " + std::to_string(first)).c_str(), n > 1 ? (n - 1) / (b.decode_ms - b.first_token_ms) * 1e3 : 0.0);
+               same ? "ids equal to HF" : ("first difference at " + std::to_string(first) + ", HF margin " +
+                                           (have_margin && first < margin.count() ? std::to_string(margin.as<float>()[first]) : std::string("-"))).c_str(), n > 1 ? (n - 1) / (b.decode_ms - b.first_token_ms) * 1e3 : 0.0);
     }
     engine_close(e);
     return test_result("gpu_kv16");

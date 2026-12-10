@@ -44,6 +44,9 @@ uint32_t dec_n_vocab(const decoder * d);
 uint32_t dec_n_layer(const decoder * d);
 uint32_t dec_n_max(const decoder * d);     // positions the sequence that a prefill started can grow to
 void     dec_reserve(decoder * d, uint32_t n);   // scratch for a prefill of n positions, which makes it itself otherwise
+// The cache holds n_ctx positions from here on, if that is more than it does, and the sequence is gone. Only a model
+// with a window grows: its position table covers the whole context.
+void     dec_grow(decoder * d, uint32_t n_ctx);
 
 // Starts the sequence with the positions of the plan. global is [n_global^2][n_embd], the features of the global
 // view; tiles is [tiles * n_local^2][n_embd], or none for a plan without tiles.

@@ -25,6 +25,7 @@ int main(int argc, char ** argv) {
         { "uocr2-webpage", { "webpage-tall.png" }, PAGES_AUTO },
         { "uocr2-doc3", { "uocr2-paper-p1.png", "uocr2-paper-p2.png", "uocr2-paper-p3.png" }, PAGES_AUTO },
         { "uocr2-doc2-tiles", { "uocr2-paper-p1.png", "uocr2-paper-p2.png" }, PAGES_TILES },
+        { "uocr2-far3", { "uocr2-paper-p1.png", "uocr2-paper-p2.png", "uocr2-paper-p1.png" }, PAGES_AUTO },
     };
     for (const auto & s : sets) {
         std::vector<image_u8> pages(s.files.size());

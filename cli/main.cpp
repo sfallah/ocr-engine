@@ -3,10 +3,12 @@
 // ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one document a line from
 // stdin (image paths separated by tabs) and answers each with "@@page <bytes>\n" and the text, so a caller can time
 // a warm page from outside.
-// Several images are the pages of one document; only Unlimited-OCR-2 takes them. Its --mode auto tiles a single
-// page and gives several pages one view each; --ctx sets the positions of the document (default 32768);
-// --max-page-tokens and --no-page-guard set its page guard; --guard-window sets the window of one page and of
-// several. --plain is refused for it: its raw output is layout blocks.
+// Several images are the pages of one document; Unlimited-OCR and Unlimited-OCR-2 take them. --mode auto tiles a
+// single page and gives several pages one view each; --guard-window sets the window of one page and of several.
+// Unlimited-OCR: several pages with --mode gundam are refused; the cache grows to the document unless --ctx sets
+// it; --plain gives several pages as the release's result.md, without the pictures.
+// Unlimited-OCR-2: --ctx sets the positions of the document (default 32768); --max-page-tokens and --no-page-guard
+// set its page guard. --plain is refused for it: its raw output is layout blocks.
 // Prompt, guard and output limit default to the model's release settings; --guard 0 switches the guard off.
 // The decoder's cache is f16, for Unlimited-OCR-2 f32 (the reference regime); --kv-f32 and --kv-f16 choose.
 #include "engine.h"
@@ -64,9 +66,9 @@ int main(int argc, char ** argv) {
     const bool unl2 = !engine_orient(e);
     if (unl2 && plain) { fprintf(stderr, "--plain is not available for this model: its output is layout blocks\n"); engine_close(e); return 2; }
     ocr_params p = engine_defaults(e);
-    if (!prompt.empty()) p.prompt = prompt;
+    if (!prompt.empty()) p.prompt = p.prompt_pages = prompt;
     if (mode == "base") p.mode = { 1024, 1024, false };
-    if (unl2 && !mode.empty()) p.pages = mode == "auto" ? PAGES_AUTO : mode == "gundam" ? PAGES_TILES : PAGES_BASE;
+    if (!mode.empty()) p.pages = mode == "auto" ? PAGES_AUTO : mode == "gundam" ? PAGES_TILES : PAGES_BASE;
     if (guard >= 0) p.guard.n = guard;
     if (guard_window >= 0) p.guard.window = p.guard_window_pages = guard_window;
     if (max_tokens >= 0) p.max_new_tokens = max_tokens;
@@ -80,7 +82,7 @@ int main(int argc, char ** argv) {
     const auto page = [&](const std::vector<image_u8> & ims, std::string & text) {
         ocr_result r;
         if (!engine_ocr_pages(e, ims, p, r, err)) return false;
-        text = (plain ? strip_grounding(r.text) : r.text) + "\n";
+        text = (!plain ? r.text : ims.size() > 1 ? plain_pages(r.text, ims.size()) : strip_grounding(r.text)) + "\n";
         if (stats) {
             const int n = (int) r.ids.size();
             fprintf(stderr, "prompt %d tokens, generated %d%s\n", r.n_prompt, n, r.hit_limit ? " (token limit reached)" : "");

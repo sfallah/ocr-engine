@@ -1,4 +1,5 @@
-// One page through the whole model: image in, text out. Unlimited-OCR-2 reads several pages as one document.
+// One page through the whole model: image in, text out. Unlimited-OCR and Unlimited-OCR-2 read several pages as one
+// document.
 // Views of 1024 pixels and of the model's tile size are set
 // up (640, in DeepSeek-OCR-2 768), which covers the release's default tiled mode and its Base mode.
 #pragma once
@@ -20,8 +21,9 @@ struct ocr_params {
     image_mode  mode;
     int         max_new_tokens = INT32_MAX;   // beyond the model's own limit on the sequence (dec_n_max)
     ngram_guard guard;   // over prompt + output; off unless set
-    // Unlimited-OCR-2: the guard sees the output only; its window for several pages, 0 for guard.window
+    // the guard's window for several pages, 0 for guard.window. Unlimited-OCR-2: the guard sees the output only
     int         guard_window_pages = 0;
+    std::string prompt_pages;            // Unlimited-OCR: the prompt for several pages, empty for prompt
     page_mode   pages = PAGES_AUTO;      // tiles for one page, one view a page for several, as the release's crop_mode None
     bool        page_guard = true;       // as many <PAGE> in the output as in the prompt
     int         max_page_tokens = 0;     // of the page guard: a page longer than this ends, 0 = no limit
@@ -36,7 +38,8 @@ struct ocr_result {
 };
 
 // n_ctx is the number of positions the decoder's cache holds: the longest sequence, or for a model with a
-// sliding window the longest prompt plus the window. 0 sizes it for the model's largest page and output.
+// sliding window the longest prompt plus the window. 0 sizes it for the model's largest page and output; for a
+// document of Unlimited-OCR it then grows to the document.
 // kv_f16 = 1 keeps that cache in f16 (dec_open): half the memory and faster decoding, outside the reference regime;
 // 0 keeps the f32 cache of the reference regime. -1 is the model's default: f32 for Unlimited-OCR-2, f16 otherwise.
 engine * engine_open(const std::string & lm_path, const std::string & mmproj_path, uint32_t n_ctx, std::string & err, int kv_f16 = -1);
@@ -47,17 +50,23 @@ void     engine_close(engine * e);
 // DeepSeek-OCR: "Free OCR.", n-grams of 35 over the whole sequence, context_length (8192) new tokens.
 // DeepSeek-OCR-2: the same, with tiles of 768.
 // Unlimited-OCR: "document parsing.", n-grams of 35 within the last 128 ids, prompt and output together up to
-// context_length (32768), the HF max_length.
+// context_length (32768), the HF max_length. Several pages: "Multi page parsing.", the last 1024 ids.
 // Unlimited-OCR-2: "Multi page parsing." after a "<PAGE><image>" a page, n-grams of 35 within the last 128 generated
 // ids (1024 for several pages), the page guard with 20000 tokens a page, up to the context (n_ctx, 32768 by default
 // of the model's 131072).
 ocr_params engine_defaults(const engine * e);
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err);
-// The pages of one document; only Unlimited-OCR-2 takes more than one.
+// The pages of one document; Unlimited-OCR and Unlimited-OCR-2 take more than one. Unlimited-OCR gives every page of
+// several one 1024 view, with prompt_pages and guard_window_pages; PAGES_TILES is refused for them.
 bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err);
 
 // whether the model's release turns an image by its EXIF orientation (image_load's orient); Unlimited-OCR-2 does not
 bool engine_orient(const engine * e);
+
+// ---- for tests
+// [rows][n_embd], the features of the global views the decoder got in the last run; empty before a run and for
+// Unlimited-OCR-2
+std::vector<float> engine_features(engine * e, size_t rows);
 
 } // namespace eng

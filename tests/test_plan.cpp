@@ -140,6 +140,67 @@ int main(int argc, char ** argv) {
         printf("plan: unlimited-ocr-2 %d page sets x modes, %d tiled pages\n", n_sets, n_tiled);
     }
 
+    // Unlimited-OCR, a document: one 1024 view a page, all pages at the one <image> (infer_multi, dump_plan_goldens.py)
+    {
+        bin_reader d(goldens + "/plan/pages.bin");
+        CHECK(d.ok());
+        const int n_docs = d.ok() ? d.i32() : 0;
+        CHECK(n_docs >= 18);
+        int n_long = 0;
+        for (int c = 0; c < n_docs; c++) {
+            view_layout v;
+            v.base_size = v.image_size = d.i32(); v.crop = false;
+            const int n = d.i32();
+            std::vector<std::vector<int32_t>> texts(n + 1);
+            texts.front() = d.i32s(); texts.back() = d.i32s();
+            const std::vector<int32_t> ids = d.i32s();
+            const std::vector<uint8_t> mask = d.bytes(ids.size()), kinds = d.bytes(ids.size());
+            const std::vector<int32_t> index = d.i32s(ids.size());
+            prompt_plan q;
+            CHECK(build_prompt(0, 128815, texts, std::vector<view_layout>(n, v), q, err));
+            bool same = q.ids == ids && q.slots.size() == ids.size();
+            for (size_t i = 0; same && i < ids.size(); i++) {
+                same = q.slots[i].kind == kinds[i] && q.slots[i].index == index[i] && (q.slots[i].kind != SLOT_TOKEN) == (mask[i] != 0);
+            }
+            CHECK(same);
+            n_long += n > 1;
+        }
+        CHECK(n_long >= 15);
+
+        // the real prompt of two pages, from the string
+        gguf_file lm1;
+        tokenizer tok1;
+        npy_array gi, gm;
+        CHECK(lm1.open(test_arg(argc, argv, 1) + "/baidu/unlimited-ocr-bf16.gguf", err) && tok1.load(lm1, err));
+        CHECK(npy_load(goldens + "/unl-doc2/prompt_token_ids.npy", gi) && npy_load(goldens + "/unl-doc2/images_seq_mask.npy", gm));
+        if (gi.descr == "<i8" && gm.count() == gi.count() && gi.count() == 551) {
+            const std::vector<int32_t> want(gi.as<int64_t>(), gi.as<int64_t>() + gi.count());
+            view_layout v;
+            v.image_size = 1024; v.crop = false;
+            const std::vector<view_layout> two(2, v);
+            prompt_plan q;
+            // white space around the prompt goes, as HF strips it (measured on infer_multi)
+            for (const char * s : { "<image>Multi page parsing.", "<image>Multi page parsing. ", " \t<image>Multi page parsing.\n",
+                                    "\n<image>Multi page parsing.\xc2\xa0\n" }) {
+                CHECK(build_prompt(tok1, s, two, q, err) && q.ids == want);
+                bool same = q.slots.size() == want.size();
+                for (size_t i = 0; same && i < want.size(); i++) same = (q.slots[i].kind != SLOT_TOKEN) == (gm.data[i] != 0);
+                CHECK(same);
+            }
+            // white space inside stays, text in front of the marker stands in front of the pages (ids as HF gives them)
+            CHECK(build_prompt(tok1, "<image>\nMulti page parsing.", two, q, err) && q.ids.size() == 552 && q.ids[547] == 201 && q.ids[548] == want[547]);
+            CHECK(build_prompt(tok1, "<image> Multi page parsing.", two, q, err) && q.ids.size() == 551 && q.ids[547] == 17209);
+            CHECK(build_prompt(tok1, "Read: <image>Multi page parsing.", two, q, err) && q.ids.size() == 554
+                  && q.ids[1] == 8158 && q.ids[2] == 28 && q.ids[3] == 223 && q.ids[4] == 128815 && q.ids[549] == 128815 && q.ids[550] == want[547]);
+            CHECK(!build_prompt(tok1, "<image>Multi<image> page parsing.", two, q, err));   // HF drops the text after a second marker
+            CHECK(!build_prompt(tok1, "Multi page parsing.", two, q, err));
+            CHECK(!build_prompt(tok1, "<image>Multi page parsing.", std::vector<view_layout>(), q, err));
+        } else {
+            CHECK(false);
+        }
+        printf("plan: unlimited-ocr %d documents, %d of several pages\n", n_docs, n_long);
+    }
+
     prompt_plan p;
     CHECK(build_prompt(0, 128815, {}, { 5, 6 }, nullptr, p, err) && p.ids == (std::vector<int32_t>{ 0, 5, 6 }));
     view_layout bad;
