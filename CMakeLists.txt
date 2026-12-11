@@ -103,15 +103,17 @@ else()
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
-        # the GPU of this machine; CMake before 3.24 has no "native", so it takes the driver's answer
-        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            execute_process(COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
-                            OUTPUT_VARIABLE cap OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-            string(REGEX REPLACE "\n.*" "" cap "${cap}")
-            string(REPLACE "." "" cap "${cap}")
-            if(NOT cap MATCHES "^[0-9]+$")
-                message(FATAL_ERROR "no GPU found: set CMAKE_CUDA_ARCHITECTURES")
-            elseif(CMAKE_VERSION VERSION_LESS 3.24)
+        # the GPU of this machine, unless CMAKE_CUDA_ARCHITECTURES or CUDAARCHS names one; CMake before 3.24 has no
+        # "native", so it takes the driver's answer
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+            if(CMAKE_VERSION VERSION_LESS 3.24)
+                execute_process(COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+                                OUTPUT_VARIABLE cap OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+                string(REGEX REPLACE "\n.*" "" cap "${cap}")
+                string(REPLACE "." "" cap "${cap}")
+                if(NOT cap MATCHES "^[0-9]+$")
+                    message(FATAL_ERROR "no GPU found: set CMAKE_CUDA_ARCHITECTURES")
+                endif()
                 set(CMAKE_CUDA_ARCHITECTURES ${cap})
             else()
                 set(CMAKE_CUDA_ARCHITECTURES native)
