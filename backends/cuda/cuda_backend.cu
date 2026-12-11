@@ -45,13 +45,19 @@ static gbuf add_buffer(gpu * g, char * p) {
     return { (uint32_t) g->bufs.size() - 1, 0 };
 }
 
-gbuf gpu_alloc(gpu * g, size_t bytes) {
+gbuf gpu_try_alloc(gpu * g, size_t bytes) {
     char * p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, bytes ? bytes : 16));
+    if (cudaMalloc(&p, bytes ? bytes : 16) != cudaSuccess) { cudaGetLastError(); return {}; }
     gpu_sync(g);
     CUDA_CHECK(cudaMemsetAsync(p, 0, bytes ? bytes : 16, g->stream));
     CUDA_CHECK(cudaStreamSynchronize(g->stream));
     return add_buffer(g, p);
+}
+
+gbuf gpu_alloc(gpu * g, size_t bytes) {
+    const gbuf b = gpu_try_alloc(g, bytes);
+    if (!b.id) { fprintf(stderr, "not enough GPU memory for a buffer of %zu bytes\n", bytes); abort(); }
+    return b;
 }
 
 void gpu_free(gpu * g, gbuf b) {

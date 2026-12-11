@@ -120,6 +120,8 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
 
     // the tables of a view: the absolute one resized as an image, those of the global blocks along their rows
     const auto host = [&](const gweight & t) { return (const float *) (f.base() + t.b.offset - file.offset); };
+    bool short_of_memory = false;
+    const auto get = [&](size_t len) { const gbuf b = gpu_try_alloc(g, len); short_of_memory |= !b.id; return b; };
     for (const sam_view & sv : views) {
         enc_sam::view v = stored;
         v.side = sv.size / s.patch.stride;
@@ -134,7 +136,7 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
             const size_t n_pos = (size_t) v.side * v.side * w, rows = 2 * v.side - 1;
             const size_t n_global = std::count_if(s.blocks.begin(), s.blocks.end(), [](const enc_sam::block & b) { return b.global; });
             std::vector<float> tab(n_pos + n_global * 2 * rows * 64);
-            v.tables = gpu_alloc(g, tab.size() * 4);
+            v.tables = get(tab.size() * 4);
             v.pos.b = v.tables;
             interp_bicubic_aa(host(stored.pos), side, v.side, w, tab.data());
             size_t at = n_pos;
@@ -146,14 +148,14 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
                     at += rows * 64;
                 }
             }
-            gpu_write(g, v.tables, tab.data(), tab.size() * 4);
+            if (v.tables.id) gpu_write(g, v.tables, tab.data(), tab.size() * 4);
         }
         s.views.push_back(v);
     }
     if (!enc_sam_shape(s, views.empty() ? 0 : views[0].size, 1, err)) return false;
 
     // every buffer for the chunk of the view that needs it largest, the output for the pass
-    const auto alloc = [&](size_t bytes) { s.bufs.push_back({ gpu_alloc(g, bytes), bytes }); return s.bufs.back().b; };
+    const auto alloc = [&](size_t bytes) { s.bufs.push_back({ get(bytes), bytes }); return s.bufs.back().b; };
     // tokens of the grids and of their windows, positions of net_2 and net_3, values of wide and of rel_h per head
     size_t n = 0, n_part = 0, n2 = 0, n3 = 0, n_wide = 0, n_rel = 0;
     for (const enc_sam::view & v : s.views) {
@@ -180,7 +182,8 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
     for (gbuf * b : { &s.q, &s.k, &s.v }) *b = alloc(n_part * w * 4);
     for (gbuf * b : { &s.rel_h, &s.rel_w }) *b = alloc(n_rel * s.heads * 4);
     s.row_max = alloc(n_part * s.heads * 4);
-    return true;
+    if (short_of_memory) err = "SAM: not enough GPU memory for these views";
+    return !short_of_memory;
 }
 
 void enc_sam_free(enc_sam & s) {

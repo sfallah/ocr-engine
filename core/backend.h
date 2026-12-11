@@ -32,6 +32,7 @@ void  gpu_close(gpu * g);
 std::string gpu_arch(gpu * g);
 
 gbuf  gpu_alloc(gpu * g, size_t bytes);     // zeroed
+gbuf  gpu_try_alloc(gpu * g, size_t bytes); // zeroed; none if out of memory
 void  gpu_free(gpu * g, gbuf b);
 void  gpu_write(gpu * g, gbuf b, const void * src, size_t bytes);
 void  gpu_read(gpu * g, gbuf b, void * dst, size_t bytes);   // syncs first

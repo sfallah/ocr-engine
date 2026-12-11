@@ -90,6 +90,8 @@ bool enc_clip_init(enc_clip & c, gpu * g, const gguf_file & f, gbuf file, const 
     // next one, so the rows of the tiles and of the global view of a page are there together
     const auto bytes = [](size_t rows, size_t cols) { return rows8(rows) * cols * 4; };
     size_t n_rows = 0, n_out = 0;
+    bool short_of_memory = false;
+    const auto get = [&](size_t len) { const gbuf b = gpu_try_alloc(g, len); short_of_memory |= !b.id; return b; };
     for (const clip_view & cv : views) {
         enc_clip::view v;
         v.n = cv.n_pos + 1;
@@ -106,25 +108,26 @@ bool enc_clip_init(enc_clip & c, gpu * g, const gguf_file & f, gbuf file, const 
             std::vector<float> tab(v.n * w);
             std::copy(stored, stored + w, tab.begin());
             interp_bicubic_aa(stored + w, side, vside, w, &tab[w]);
-            v.table = gpu_alloc(g, tab.size() * 4);
-            gpu_write(g, v.table, tab.data(), tab.size() * 4);
+            v.table = get(tab.size() * 4);
+            if (v.table.id) gpu_write(g, v.table, tab.data(), tab.size() * 4);
             v.pos.b = v.table;
         }
         // 8 rows to spare: a chunk is written in whole tiles of 8 rows wherever it starts
-        v.out = gpu_alloc(g, bytes((size_t) v.max_n * cv.n_pos + 8, out));
+        v.out = get(bytes((size_t) v.max_n * cv.n_pos + 8, out));
         c.views.push_back(v);
         n_rows = std::max(n_rows, v.chunk * rows8(v.n));
         n_out = std::max(n_out, (size_t) v.chunk * cv.n_pos);
     }
     if (!enc_clip_shape(c, views.empty() ? 0 : views[0].n_pos, 1, err)) return false;
     c.x.resize(keep_stages ? c.layers.size() + 2 : 2);
-    for (gbuf & b : c.x) b = gpu_alloc(g, bytes(n_rows, w));
-    c.h = gpu_alloc(g, bytes(n_rows, w));
-    c.mid = gpu_alloc(g, bytes(n_rows, w));
-    c.t = gpu_alloc(g, bytes(n_rows, w));
-    c.wide = gpu_alloc(g, bytes(n_rows, std::max(3 * w, ffn)));
-    c.proj_in = gpu_alloc(g, bytes(n_out, 2 * w));
-    return true;
+    for (gbuf & b : c.x) b = get(bytes(n_rows, w));
+    c.h = get(bytes(n_rows, w));
+    c.mid = get(bytes(n_rows, w));
+    c.t = get(bytes(n_rows, w));
+    c.wide = get(bytes(n_rows, std::max(3 * w, ffn)));
+    c.proj_in = get(bytes(n_out, 2 * w));
+    if (short_of_memory) err = "CLIP: not enough GPU memory for these views";
+    return !short_of_memory;
 }
 
 void enc_clip_free(enc_clip & c) {

@@ -64,7 +64,8 @@ static bool set_up_views(engine * e, bool all, std::string & err) {
     }
     const uint64_t side = all ? 1280 : 1024;
     e->pixel_bytes = 3 * side * side * 4;
-    e->pixels = gpu_alloc(e->g, e->pixel_bytes);
+    e->pixels = gpu_try_alloc(e->g, e->pixel_bytes);
+    if (ok && !e->pixels.id) { err = "not enough GPU memory for the pixels"; ok = false; }
     e->all_set_up = all && ok;
     return ok;
 }
