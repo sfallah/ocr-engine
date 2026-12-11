@@ -58,7 +58,7 @@ page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-
 | Option | |
 |---|---|
 | `--prompt text` | replace the default prompt |
-| `--mode base` | one 1024 view instead of tiles; also `gundam` (tiles) and `auto` (default: tiles for one page, one view a page for several); Unlimited-OCR refuses tiles for several pages |
+| `--mode base` | one 1024 view instead of tiles; also `gundam` (tiles) and `auto` (default: tiles for one page, one view a page for several); DeepSeek-OCR also `tiny` (512), `small` (640) and `large` (1280), one view each; Unlimited-OCR refuses tiles for several pages |
 | `--ctx n` | Unlimited-OCR: the cache's positions (default: it grows to the document, at most 32768); Unlimited-OCR-2: positions of the document, default 32768, at most 131072 |
 | `--max-page-tokens n`, `--no-page-guard` | Unlimited-OCR-2: the page guard (as many `<PAGE>` as pages, 20000 tokens a page) |
 | `--guard n`, `--guard-window n` | repetition guard; `--guard 0` turns it off |
@@ -80,5 +80,6 @@ the dumps.
 
 ## License
 
-MIT. Bundled: [libjpeg-turbo](https://libjpeg-turbo.org) 3.1.4.1 (BSD-style), pinned so that decoded pixels match the
-reference, and [stb_image](https://github.com/nothings/stb) (public domain / MIT).
+MIT. Bundled, pinned so that decoded pixels match the reference: [libjpeg-turbo](https://libjpeg-turbo.org) 3.1.4.1
+(BSD-style), [zlib](https://zlib.net) 1.3.2 and [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.3.3 (zlib license), and
+nine C files of [Pillow](https://python-pillow.org) 12.3.0's `libImaging`, unchanged (MIT-CMU, `third_party/pillow-12.3.0/LICENSE`).

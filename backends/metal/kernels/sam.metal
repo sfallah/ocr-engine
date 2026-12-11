@@ -70,7 +70,7 @@ struct SamRelArgs { uint side; uint heads; };
 kernel void rel_pos(constant SamRelArgs & a [[buffer(0)]], device const float * Q [[buffer(1)]], device const float * TH [[buffer(2)]],
                     device const float * TW [[buffer(3)]], device float * RH [[buffer(4)]], device float * RW [[buffer(5)]],
                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
-    threadgroup float gh[8 * 128], gw[8 * 128];
+    threadgroup float gh[8 * 160], gw[8 * 160];   // tables of up to 159 rows (grids of 80)
     const uint n = a.side * a.side, rows = 2 * a.side - 1, row = (tg.z * a.heads + tg.y) * n;
     const uint q0 = min(tg.x * 8, n - 8), ql = ti / 4, q = q0 + ql;
     simdgroup_float8x8 mq[8];
@@ -84,13 +84,13 @@ kernel void rel_pos(constant SamRelArgs & a [[buffer(0)]], device const float * 
             simdgroup_load(t, TW + r * 64 + 8 * i, 64, 0, true);
             simdgroup_multiply_accumulate(sw, mq[i], t, sw);
         }
-        simdgroup_store(sh, gh + r, 128);
-        simdgroup_store(sw, gw + r, 128);
+        simdgroup_store(sh, gh + r, 160);
+        simdgroup_store(sw, gw + r, 160);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (q < tg.x * 8) return;
-    threadgroup const float * ph = gh + ql * 128 + q / a.side + a.side - 1;
-    threadgroup const float * pw = gw + ql * 128 + q % a.side + a.side - 1;
+    threadgroup const float * ph = gh + ql * 160 + q / a.side + a.side - 1;
+    threadgroup const float * pw = gw + ql * 160 + q % a.side + a.side - 1;
     device float * rh = RH + (ulong) (row + q) * a.side;
     device float * rw = RW + (ulong) (row + q) * a.side;
     for (uint k = ti % 4; k < a.side; k += 4) { rh[k] = ph[-(int) k]; rw[k] = pw[-(int) k]; }

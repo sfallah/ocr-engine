@@ -17,7 +17,8 @@ struct engine {
     gguf_file lm, mm;
     gpu *     g = nullptr;
     gbuf      lm_buf, mm_buf, pixels, tile_pixels;
-    size_t    tile_bytes = 0;
+    size_t    tile_bytes = 0, pixel_bytes = 0;
+    bool      all_set_up = false;             // DeepSeek-OCR: the views of Tiny and Large too, from their first page on
     int       min_tiles = 2, max_tiles = 9;   // of a page, from the mmproj
     int       tile = 640;                     // pixels per side of a tile
     bool      v2 = false;                     // DeepSeek-OCR-2: the Qwen2 tower in place of CLIP, no newlines in the image sequence
@@ -39,6 +40,34 @@ struct engine {
 
 static const uint32_t max_tiles = 32;   // the most any model of the family makes
 static const int      max_text = 256;   // prompt tokens around the image that the automatic context allows for
+
+// The encoders and the pixel buffer: the 1024 view, and tiles up to the largest grid the preprocessing makes. With
+// all, DeepSeek-OCR's single views of 512 and 1280 too (Small's 640 is the tiles').
+static bool set_up_views(engine * e, bool all, std::string & err) {
+    enc_sam_free(e->sam);
+    enc_clip_free(e->clip);
+    enc_qwen_free(e->qwen);
+    gpu_free(e->g, e->pixels);
+    bool ok;
+    if (e->v2) {
+        const uint32_t n = (uint32_t) e->max_tiles;
+        ok = enc_sam_init(e->sam, e->g, e->mm, e->mm_buf, { { 1024, 1 }, { 768, n } }, false, err) &&
+             enc_qwen_init(e->qwen, e->g, e->mm, e->mm_buf, { { 256, 1 }, { 144, n } }, false, err);
+    } else {
+        std::vector<sam_view> sv = { { 1024, 1 }, { 640, max_tiles } };
+        std::vector<clip_view> cv = { { 256, 1 }, { 100, max_tiles } };
+        if (all) {
+            sv.insert(sv.end(), { { 512, 1 }, { 1280, 1 } });
+            cv.insert(cv.end(), { { 64, 1 }, { 400, 1 } });
+        }
+        ok = enc_sam_init(e->sam, e->g, e->mm, e->mm_buf, sv, false, err) && enc_clip_init(e->clip, e->g, e->mm, e->mm_buf, cv, false, err);
+    }
+    const uint64_t side = all ? 1280 : 1024;
+    e->pixel_bytes = 3 * side * side * 4;
+    e->pixels = gpu_alloc(e->g, e->pixel_bytes);
+    e->all_set_up = all && ok;
+    return ok;
+}
 
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -86,18 +115,7 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
         e->mm_buf = gpu_map(e->g, e->mm, err);
         ok = e->lm_buf.id && e->mm_buf.id;
     }
-    // the 1024 view, and tiles up to the largest grid the preprocessing makes
-    if (e->v2) {
-        const uint32_t n = (uint32_t) e->max_tiles;
-        ok = ok && enc_sam_init(e->sam, e->g, e->mm, e->mm_buf, { { 1024, 1 }, { 768, n } }, false, err) &&
-                   enc_qwen_init(e->qwen, e->g, e->mm, e->mm_buf, { { 256, 1 }, { 144, n } }, false, err);
-    } else {
-        ok = ok && enc_sam_init(e->sam, e->g, e->mm, e->mm_buf, { { 1024, 1 }, { 640, max_tiles } }, false, err) &&
-                   enc_clip_init(e->clip, e->g, e->mm, e->mm_buf, { { 256, 1 }, { 100, max_tiles } }, false, err);
-    }
-    if (ok) {
-        e->pixels = gpu_alloc(e->g, 3ull * 1024 * 1024 * 4);
-    }
+    ok = ok && set_up_views(e, false, err);
     ok = ok && (e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, n_ctx, false, err, kv_f16 < 0 ? !e->dash : kv_f16 != 0)) != nullptr;
     if (!ok) { engine_close(e); return nullptr; }
     return e;
@@ -121,6 +139,28 @@ ocr_params engine_defaults(const engine * e) {
         p.max_new_tokens = (int) e->ctx_len;   // HF's max_new_tokens
     }
     return p;
+}
+
+static bool all_views(const engine * e) { return !e->v2 && !e->window && !e->dash; }
+
+bool engine_mode(const engine * e, const std::string & name, ocr_params & p, std::string & err) {
+    if (name == "auto") {
+        p.mode = engine_defaults(e).mode;
+        p.pages = PAGES_AUTO;
+        return true;
+    }
+    if (!image_mode_named(name, all_views(e), e->tile, p.mode)) { err = "mode " + name + " is not one of this model's"; return false; }
+    p.pages = name == "gundam" ? PAGES_TILES : PAGES_BASE;
+    return true;
+}
+
+static bool known_mode(const engine * e, const image_mode & m) {
+    for (const char * name : { "tiny", "small", "base", "large", "gundam" }) {
+        image_mode k;
+        if (image_mode_named(name, all_views(e), e->tile, k) && k.base_size == m.base_size && k.image_size == m.image_size &&
+            k.crop_mode == m.crop_mode) return true;
+    }
+    return false;
 }
 
 void engine_close(engine * e) {
@@ -152,6 +192,13 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
     e->feat = {};
     if (e->dash) return engine_ocr_pages(e, { img }, p, out, err);
     out = ocr_result();
+    if (!known_mode(e, p.mode)) { err = "not a mode of this model's card"; return false; }
+    // Tiny and Large are set up on their first page, not at open, to save their memory
+    if (!p.mode.crop_mode && p.mode.image_size != 1024 && p.mode.image_size != e->tile && !e->all_set_up && !set_up_views(e, true, err)) {
+        std::string again;   // back to the views of open, so the next pages still run
+        if (!set_up_views(e, false, again)) err += "; " + again;
+        return false;
+    }
     double t0 = now_ms();
     image_views views;
     if (!image_preprocess(img, p.mode, views, err, e->min_tiles, e->max_tiles, e->tile)) return false;
@@ -165,7 +212,7 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
 
     t0 = now_ms();
     const uint32_t n_tiles = views.cols * views.rows > 1 ? views.cols * views.rows : 0;
-    if (views.global.size() > 3ull * 1024 * 1024 || n_tiles > max_tiles) { err = "view larger than the engine is set up for"; return false; }
+    if (views.global.size() * 4 > e->pixel_bytes || n_tiles > max_tiles) { err = "view larger than the engine is set up for"; return false; }
     // the views of one size share the encoders' output
     if (n_tiles && views.global_size == views.tile_size) { err = "a tiled mode needs a global view larger than its tiles"; return false; }
     gpu_write(e->g, e->pixels, views.global.data(), views.global.size() * 4);

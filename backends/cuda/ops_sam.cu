@@ -76,7 +76,7 @@ __global__ void k_qkv_split(const float4 * X, const float4 * bias, float4 * Q, f
 constexpr int REL_Q = 32, REL_LD = 68;
 
 __global__ void __launch_bounds__(256) k_rel_pos(const float * Q, const float * TH, const float * TW, float * RH, float * RW, uint32_t side, uint32_t heads) {
-    __shared__ __align__(16) float tab[127 * REL_LD];
+    __shared__ __align__(16) float tab[159 * REL_LD];   // tables of up to 159 rows (grids of 80), 43 KB
     const uint32_t n = side * side, rows = 2 * side - 1, row = (blockIdx.z * heads + blockIdx.y) * n;
     const uint32_t ql = threadIdx.x / 8, jl = threadIdx.x % 8, q = min(blockIdx.x * REL_Q + ql, n - 1);
     const bool live = blockIdx.x * REL_Q + ql < n;
@@ -137,7 +137,7 @@ void op_sam_qkv_split(gpu * g, gbuf x, gweight bias, gbuf q, gbuf k, gbuf v, uin
 }
 
 void op_sam_rel_pos(gpu * g, gbuf q, gweight tab_h, gweight tab_w, gbuf rel_h, gbuf rel_w, uint32_t n_win, uint32_t side, uint32_t heads) {
-    require(tab_h.type == TENSOR_F32 && tab_w.type == TENSOR_F32 && side >= 5 && side <= 64, "op_sam_rel_pos: f32 tables and 5 <= side <= 64 only");
+    require(tab_h.type == TENSOR_F32 && tab_w.type == TENSOR_F32 && side >= 5 && side <= 80, "op_sam_rel_pos: f32 tables and 5 <= side <= 80 only");
     const dim3 grid((side * side + REL_Q - 1) / REL_Q, heads, n_win);
     k_rel_pos<<<grid, REL_Q * 8, 0, cuda_stream(g)>>>(cuda_ptr(g, q), cuda_ptr(g, tab_h.b), cuda_ptr(g, tab_w.b), cuda_ptr(g, rel_h), cuda_ptr(g, rel_w), side, heads);
     CUDA_LAUNCHED();

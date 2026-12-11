@@ -8,3 +8,4 @@ __pycache__/
 eval/fox/images/
 eval/fox/gt/
 eval/fox/en_page_ocr.json
+.idea/

@@ -92,10 +92,13 @@ int main(int argc, char ** argv) {
     }
 
     // the reference pages from their image files, twice each; a document's pages separated by commas
-    struct page { const char * model, * name, * file; };
+    struct page { const char * model, * name, * file, * mode; };
     const page pages[] = {
         { "ds", "v1-test1-view", "test-1.jpeg" }, { "ds", "v1-positive-tiles", "test-1-positive.png" }, { "ds", "v1-grid", "test-multi-grid.jpg" },
-        { "ds", "v1-webpage", "webpage-tall.png" }, { "unl", "unl-test1", "test-1.jpeg" }, { "unl", "unl-tables", "paper-tables.png" },
+        { "ds", "v1-webpage", "webpage-tall.png" }, { "ds", "v1-tiny-positive", "test-1-positive.png", "tiny" }, { "ds", "v1-tiny-grid", "test-multi-grid.jpg", "tiny" },
+        { "ds", "v1-small-positive", "test-1-positive.png", "small" }, { "ds", "v1-small-grid", "test-multi-grid.jpg", "small" },
+        { "ds", "v1-large-grid", "test-multi-grid.jpg", "large" }, { "ds", "v1-large-tables", "paper-tables.png", "large" },
+        { "unl", "unl-test1", "test-1.jpeg" }, { "unl", "unl-tables", "paper-tables.png" },
         { "unl", "unl-doc2", "uocr2-paper-p1.png,uocr2-paper-p2.png" }, { "unl", "unl-doc3", "uocr2-paper-p1.png,uocr2-paper-p2.png,uocr2-paper-p3.png" },
         { "unl", "unl-rep2", "uocr2-paper-p1.png,uocr2-paper-p1.png" }, { "unl", "unl-far3", "uocr2-paper-p1.png,uocr2-paper-p2.png,uocr2-paper-p1.png" },
     };
@@ -112,6 +115,7 @@ int main(int argc, char ** argv) {
         }
         ocr_params p = engine_defaults(e);
         if (pg.model == std::string("ds")) { p.prompt = "<image>\nFree OCR. "; p.guard.n = 0; }
+        if (pg.mode) CHECK(engine_mode(e, pg.mode, p, err));
         std::vector<image_u8> img;
         npy_array want, margin;
         for (size_t at = 0, end; at <= strlen(pg.file); at = end + 1) {

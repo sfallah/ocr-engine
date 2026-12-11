@@ -1,7 +1,8 @@
 // One page through the whole model: image in, text out. Unlimited-OCR and Unlimited-OCR-2 read several pages as one
 // document.
 // Views of 1024 pixels and of the model's tile size are set
-// up (640, in DeepSeek-OCR-2 768), which covers the release's default tiled mode and its Base mode.
+// up (640, in DeepSeek-OCR-2 768), which covers the release's default tiled mode and its Base mode. DeepSeek-OCR's
+// Tiny and Large views are set up on their first page.
 #pragma once
 
 #include "guard.h"
@@ -55,6 +56,11 @@ void     engine_close(engine * e);
 // ids (1024 for several pages), the page guard with 20000 tokens a page, up to the context (n_ctx, 32768 by default
 // of the model's 131072).
 ocr_params engine_defaults(const engine * e);
+
+// A mode of the model card by name into p (image_mode_named), or auto: tiles for one page, one view a page for
+// several. Only DeepSeek-OCR has tiny, small and large; engine_ocr refuses any mode not named so, except
+// for Unlimited-OCR-2, which ignores the mode.
+bool engine_mode(const engine * e, const std::string & name, ocr_params & p, std::string & err);
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err);
 // The pages of one document; Unlimited-OCR and Unlimited-OCR-2 take more than one. Unlimited-OCR gives every page of

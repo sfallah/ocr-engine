@@ -21,6 +21,11 @@ struct image_mode {
     bool crop_mode = true;
 };
 
+// The modes of the model cards by name. DeepSeek-OCR (its HF model card, all_views): tiny 512, small 640, base 1024 and
+// large 1280, one view each, and gundam, a 1024 view with tiles. The other models: base and gundam only. tile is the
+// model's tile side. False for any other name.
+bool image_mode_named(const std::string & name, bool all_views, int tile, image_mode & mode);
+
 // float32 as ToTensor + Normalize leave it; the release casts to bfloat16 before the encoder
 struct image_views {
     int global_size = 0;

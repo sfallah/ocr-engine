@@ -368,9 +368,15 @@ def png_insert(png, chunk, before):
     return png[:at] + chunk + png[at:]
 
 
-def raw_png(a, color_type, depth, interlace=False):
-    """The PNG variants PIL cannot write: 16-bit colour, low-depth gray, Adam7. Filter 0 on every row."""
-    h, w = a.shape[:2]
+def paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if pa <= pb and pa <= pc else b if pb <= pc else c
+
+
+def scan_data(a, color_type, depth, interlace=False, filters=(0,)):
+    """The uncompressed image data of a PNG: row i of each pass with filter type filters[i % len(filters)]"""
+    bpp = max(1, {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type] * depth // 8)
 
     def scanlines(sub):
         if sub.shape[0] == 0 or sub.shape[1] == 0:
@@ -382,12 +388,25 @@ def raw_png(a, color_type, depth, interlace=False):
         else:
             bits = np.unpackbits(sub.astype(np.uint8)[:, :, None], axis=2)[:, :, 8 - depth:]
             rows = np.packbits(bits.reshape(sub.shape[0], -1), axis=1)
-        return b"".join(b"\0" + r.tobytes() for r in rows)
+        out, prev = [], bytes(rows.shape[1])
+        for i, r in enumerate(rows.tobytes()[k:k + rows.shape[1]] for k in range(0, rows.size, rows.shape[1])):
+            t = filters[i % len(filters)]
+            f = bytes((r[x] - [0, r[x - bpp] if x >= bpp else 0, prev[x], ((r[x - bpp] if x >= bpp else 0) + prev[x]) // 2,
+                               paeth(r[x - bpp] if x >= bpp else 0, prev[x], prev[x - bpp] if x >= bpp else 0)][t]) & 255
+                      for x in range(len(r)))
+            out.append(bytes([t]) + f)
+            prev = r
+        return b"".join(out)
 
     passes = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
-    raw = b"".join(scanlines(a[y0::dy, x0::dx]) for x0, y0, dx, dy in passes) if interlace else scanlines(a)
-    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, color_type, 0, 0, interlace))
-            + png_chunk(b"IDAT", zlib.compress(raw)) + png_chunk(b"IEND", b""))
+    return b"".join(scanlines(a[y0::dy, x0::dx]) for x0, y0, dx, dy in passes) if interlace else scanlines(a)
+
+
+def raw_png(a, color_type, depth, interlace=False, filters=(0,), extra=b""):
+    """The PNG variants PIL cannot write: 16-bit colour, low-depth gray, Adam7, chosen filter types"""
+    h, w = a.shape[:2]
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, color_type, 0, 0, interlace)) + extra
+            + png_chunk(b"IDAT", zlib.compress(scan_data(a, color_type, depth, interlace, filters))) + png_chunk(b"IEND", b""))
 
 
 def tiff_orientation(value, endian="<", kind=3, count=1, far=False):
@@ -407,18 +426,29 @@ XMP_ELEM = XMP % '><tiff:Orientation>8</tiff:Orientation>'
 
 
 def decode_cases(out, rng, images_dir):
-    counts = {"decode_png": 0, "decode_jpeg": 0, "decode_xfail": 0}
+    counts = {"decode_png": 0, "decode_png_plain": 0, "decode_jpeg": 0}
 
     def emit(group, path, reason=""):
+        rel = path if os.path.isabs(path) else os.path.relpath(path, out.root)
         try:
             # load_pil_images()
             pil_img = load_image(path)
             pil_img = pil_img.convert("RGB")
-            ref = out.npy("decode/" + os.path.basename(path) + ".npy", np.asarray(pil_img))
+            a = np.asarray(pil_img)
+            ref = out.npy("decode/" + os.path.basename(path) + ".npy", a)
         except Exception:
-            ref = "error"   # the release raises
-        out.case(group, path if os.path.isabs(path) else os.path.relpath(path, out.root), ref, reason)
+            a, ref = None, "error"   # the release raises
+        out.case(group, rel, ref, reason)
         counts[group] += 1
+        if group == "decode_png":
+            # without exif_transpose(), as Unlimited-OCR-2 reads its pages
+            try:
+                b = np.asarray(Image.open(path).convert("RGB"))
+                plain = ref if a is not None and np.array_equal(a, b) else out.npy("decode/" + os.path.basename(path) + ".plain.npy", b)
+            except Exception:
+                plain = "error"
+            out.case("decode_png_plain", rel, plain)
+            counts["decode_png_plain"] += 1
 
     def save(name, data):
         with open(out.path("decode/" + name), "wb") as f:
@@ -483,14 +513,317 @@ def decode_cases(out, rng, images_dir):
     for name, data in png.items():
         emit("decode_png", save(name + ".png", data))
 
-    # orientation sources the engine does not read
+    # the orientation in PNG text chunks (getexif(): info["exif"], else "Raw profile type exif", else XMP), and
+    # what PngImagePlugin refuses or drops on the way
     info = PngImagePlugin.PngInfo()
     info.add_itxt("XML:com.adobe.xmp", XMP_ATTR, zip=True)
-    emit("decode_xfail", save("xmp_compressed_6.png", png_bytes(rgb, pnginfo=info)), "orientation only in a compressed iTXt XMP packet")
+    emit("decode_png", save("xmp_compressed_6.png", png_bytes(rgb, pnginfo=info)))
     exif = b"Exif\0\0" + tiff_orientation(6)
+    raw6 = ("\nexif\n%8d\n%s\n" % (len(exif), exif.hex())).encode()
     info = PngImagePlugin.PngInfo()
-    info.add_text("Raw profile type exif", "\nexif\n%8d\n%s\n" % (len(exif), exif.hex()), zip=True)
-    emit("decode_xfail", save("raw_profile_exif_6.png", png_bytes(rgb, pnginfo=info)), "orientation only in an ImageMagick 'Raw profile type exif' text chunk")
+    info.add_text("Raw profile type exif", raw6.decode(), zip=True)
+    emit("decode_png", save("raw_profile_exif_6.png", png_bytes(rgb, pnginfo=info)))
+
+    def text(kw, v):
+        return png_chunk(b"tEXt", kw + b"\0" + v)
+
+    def ztxt(kw, v, method=b"\0"):
+        return png_chunk(b"zTXt", kw + b"\0" + method + v)
+
+    def itxt(kw, v, compressed=False, lang=b"", method=b"\0"):
+        return png_chunk(b"iTXt", kw + b"\0" + (b"\1" if compressed else b"\0") + method + lang + b"\0\0" + v)
+
+    def with_chunks(before=(), after=()):
+        data = png_bytes(rgb)
+        for c in before:
+            data = png_insert(data, c, b"IDAT")
+        for c in after:
+            data = png_insert(data, c, b"IEND")
+        return data
+
+    def split_idat(data, between):
+        """the one IDAT chunk as two, with between in the middle"""
+        at = data.index(b"IDAT") - 4
+        n = struct.unpack(">I", data[at:at + 4])[0]
+        body = data[at + 8:at + 8 + n]
+        return data[:at] + png_chunk(b"IDAT", body[:n // 2]) + between + png_chunk(b"IDAT", body[n // 2:]) + data[at + 12 + n:]
+
+    xmp6, xmp8 = XMP_ATTR.encode(), XMP_ELEM.encode()
+    z = zlib.compress
+    stored = zlib.compress(xmp6, 0)
+    bad_crc = text(b"XML:com.adobe.xmp", xmp6)
+    bad_crc = bad_crc[:-4] + bytes(4)
+    exif3 = png_chunk(b"eXIf", tiff_orientation(3))
+    raw = {
+        "xmp_text_6": with_chunks([text(b"XML:com.adobe.xmp", xmp6)]),
+        "xmp_ztxt_8": with_chunks([ztxt(b"XML:com.adobe.xmp", z(xmp8))]),
+        "raw_profile_text_6": with_chunks([text(b"Raw profile type exif", raw6)]),
+        "raw_profile_itxt_6": with_chunks([itxt(b"Raw profile type exif", raw6)]),
+        "raw_profile_itxt_zip_6": with_chunks([itxt(b"Raw profile type exif", z(raw6), compressed=True)]),
+        "raw_profile_spaced_6": with_chunks([text(b"Raw profile type exif", b"\nexif\n  12\n" + b" \t".join(
+            exif.hex()[k:k + 2].encode() for k in range(0, len(exif.hex()), 2)) + b"\r\n")]),
+        "raw_profile_split_pair": with_chunks([text(b"Raw profile type exif", b"\nexif\n12\n4" + b" " + exif.hex()[1:].encode())]),
+        "raw_profile_bad_hex": with_chunks([text(b"Raw profile type exif", b"\nexif\n12\n" + exif.hex().encode() + b"zz"),
+                                            text(b"XML:com.adobe.xmp", xmp8)]),
+        "raw_profile_short_xmp_8": with_chunks([text(b"Raw profile type exif", b"\nexif\n"), text(b"XML:com.adobe.xmp", xmp8)]),
+        "raw_profile_latin1_lines_6": with_chunks([text(b"Raw profile type exif", b"\xff\nexif\xe9\n12\n" + exif.hex().encode())]),
+        "text_exif_6": with_chunks([text(b"exif", tiff_orientation(6))]),
+        "text_exif_empty_xmp_8": with_chunks([text(b"exif", b""), text(b"XML:com.adobe.xmp", xmp8)]),
+        "text_exif_keyword_only_xmp_8": with_chunks([png_chunk(b"tEXt", b"exif"), text(b"XML:com.adobe.xmp", xmp8)]),
+        "ztxt_exif_str_xmp": with_chunks([ztxt(b"exif", z(tiff_orientation(6))), text(b"XML:com.adobe.xmp", xmp8)]),
+        "itxt_exif_str_xmp": with_chunks([itxt(b"exif", b"II*\0"), text(b"XML:com.adobe.xmp", xmp8)]),
+        "exif_3_raw_profile_6": with_chunks([exif3, text(b"Raw profile type exif", raw6)]),
+        "raw_profile_6_exif_3_after": with_chunks([text(b"Raw profile type exif", raw6)], [exif3]),
+        "exif_double_prefix_6": with_chunks([png_chunk(b"eXIf", exif)]),
+        "exif_3_then_6_after": with_chunks([exif3], [png_chunk(b"eXIf", tiff_orientation(6))]),
+        "two_xmp_6_8": with_chunks([itxt(b"XML:com.adobe.xmp", xmp6), text(b"XML:com.adobe.xmp", xmp8)]),
+        "two_xmp_8_6_after": with_chunks([ztxt(b"XML:com.adobe.xmp", z(xmp8))], [itxt(b"XML:com.adobe.xmp", xmp6)]),
+        "xmp_text_6_after": with_chunks(after=[text(b"XML:com.adobe.xmp", xmp6)]),
+        "xmp_ztxt_8_after": with_chunks(after=[ztxt(b"XML:com.adobe.xmp", z(xmp8))]),
+        "raw_profile_6_after": with_chunks(after=[ztxt(b"Raw profile type exif", z(raw6))]),
+        "itxt_bad_zlib_keeps_6": with_chunks([text(b"XML:com.adobe.xmp", xmp6), itxt(b"XML:com.adobe.xmp", b"\x78\x9c\xff\xff\xff", compressed=True)]),
+        "itxt_method_1_keeps_6": with_chunks([text(b"XML:com.adobe.xmp", xmp6), itxt(b"XML:com.adobe.xmp", z(xmp8), compressed=True, method=b"\1")]),
+        "ztxt_bad_zlib_empties_6": with_chunks([text(b"XML:com.adobe.xmp", xmp6), ztxt(b"XML:com.adobe.xmp", b"\x78\x9c\xff\xff\xff")]),
+        "ztxt_bad_zlib_raw_xmp_8": with_chunks([text(b"Raw profile type exif", raw6), ztxt(b"Raw profile type exif", b"\x78\x9c\xff\xff\xff"),
+                                                text(b"XML:com.adobe.xmp", xmp8)]),
+        "ztxt_bad_adler": with_chunks([ztxt(b"XML:com.adobe.xmp", z(xmp6)[:-4] + bytes(4))]),
+        "ztxt_cut_6": with_chunks([ztxt(b"XML:com.adobe.xmp", stored[:-12])]),
+        "ztxt_trailing_6": with_chunks([ztxt(b"XML:com.adobe.xmp", z(xmp6) + b"garbage")]),
+        "ztxt_method_1": with_chunks([ztxt(b"XML:com.adobe.xmp", z(xmp6), method=b"\1")]),
+        "ztxt_method_1_after": with_chunks(after=[ztxt(b"XML:com.adobe.xmp", z(xmp6), method=b"\1")]),
+        "ztxt_over_1mib": with_chunks([ztxt(b"Comment", z(bytes((1 << 20) + 1)))]),
+        "ztxt_1mib": with_chunks([ztxt(b"Comment", z(bytes(1 << 20))), text(b"XML:com.adobe.xmp", xmp6)]),
+        "ztxt_over_1mib_after": with_chunks(after=[ztxt(b"Comment", z(bytes((1 << 20) + 1)))]),
+        "itxt_over_1mib": with_chunks([itxt(b"Comment", z(bytes((1 << 20) + 1)), compressed=True)]),
+        "text_memory_over": with_chunks([ztxt(b"Comment", z(bytes((1 << 20) - 1024)))] * 66),
+        "itxt_xmp_bad_utf8_6": with_chunks([itxt(b"XML:com.adobe.xmp", xmp6 + b"\xff")]),
+        "itxt_xmp_bad_lang_6": with_chunks([itxt(b"XML:com.adobe.xmp", xmp6, lang=b"\xc0\xaf")]),
+        "itxt_xmp_surrogate_6": with_chunks([itxt(b"XML:com.adobe.xmp", xmp6 + b"\xed\xa0\x80")]),
+        "itxt_xmp_utf8_6": with_chunks([itxt(b"XML:com.adobe.xmp", "<!-- é中\U0001f600 -->".encode() + xmp6)]),
+        "text_xmp_keyword": with_chunks([text(b"xmp", xmp6)]),
+        "xmp_empty_then_itxt_bytes_6": with_chunks([itxt(b"XML:com.adobe.xmp", xmp6 + b"\xff"), text(b"XML:com.adobe.xmp", b"")]),
+        "bad_crc_before_idat": with_chunks([bad_crc]),
+        "bad_crc_after_idat": with_chunks(after=[bad_crc]),
+        "bad_chunk_id_before_idat": with_chunks([png_chunk(b"a-b!", b"x")]),
+        "bad_chunk_id_after_idat": with_chunks(after=[png_chunk(b"a-b!", b"x"), png_chunk(b"eXIf", tiff_orientation(6))]),
+        "cut_chunk_after_idat": png_bytes(rgb)[:-12] + struct.pack(">I", 100) + b"tEXtabc",
+        "no_iend_xmp_6_after": png_bytes(rgb)[:-12] + text(b"XML:com.adobe.xmp", xmp6),
+        # where stb on its own is stricter or looser than PIL
+        "unknown_critical_before_idat": with_chunks([png_chunk(b"ABCD", b"x")]),
+        "unknown_critical_after_idat": with_chunks(after=[png_chunk(b"ABCD", b"x")]),
+        "idat_split": split_idat(png_bytes(rgb), b""),
+        "idat_split_by_text": split_idat(png_bytes(rgb), text(b"Comment", b"x")),
+        "trailing_after_iend": png_bytes(rgb) + text(b"XML:com.adobe.xmp", xmp6),
+        "no_iend": png_bytes(rgb)[:-12],
+    }
+    for name, data in raw.items():
+        emit("decode_png", save(name + ".png", data))
+
+    # the image data: ZipDecode.c, the load loop that feeds it, the chunks around it, and convert("RGB")
+    prng = np.random.default_rng(20261210)   # its own, so the cases after these stay as they were
+
+    def ihdr(iw, ih, depth, color, interlace=0, comp=0, filt=0):
+        return png_chunk(b"IHDR", struct.pack(">IIBBBBB", iw, ih, depth, color, comp, filt, interlace))
+
+    def png_of(*chunks):
+        return b"\x89PNG\r\n\x1a\n" + b"".join(chunks) + png_chunk(b"IEND", b"")
+
+    def idat(data, cid=b"IDAT"):
+        return png_chunk(cid, data)
+
+    def actl(frames):
+        return png_chunk(b"acTL", struct.pack(">II", frames, 0))
+
+    def fctl(seq, fw, fh, x=0, y=0):
+        return png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, fw, fh, x, y, 1, 10, 0, 0))
+
+    def fdat(seq, data):
+        return png_chunk(b"fdAT", struct.pack(">I", seq) + data)
+
+    def plte(n):
+        return png_chunk(b"PLTE", bytes(prng.integers(0, 256, n, dtype=np.uint8)))
+
+    a8 = np.asarray(rgb)
+    g8 = np.asarray(gray)
+    idx4, idx8 = prng.integers(0, 16, (h, w)), prng.integers(0, 256, (h, w))
+    mixed = (0, 1, 2, 3, 4, 4, 3, 2, 1)
+    head = ihdr(w, h, 8, 2)
+    stream = scan_data(a8, 2, 8, filters=mixed)
+    zs = zlib.compress(stream)
+    row = 1 + 3 * w
+    flush = zlib.compressobj()
+    synced = b"".join(flush.compress(stream[k:k + row]) + flush.flush(zlib.Z_SYNC_FLUSH) for k in range(0, len(stream), row)) + flush.flush()
+    big = content("noise", 300, 300, prng)
+    zbig = zlib.compress(scan_data(big, 2, 8))
+    bad_filter = bytearray(stream)
+    bad_filter[3 * row] = 5
+    sub = scan_data(a8[:10, :20], 2, 8, filters=mixed)
+    sub7 = scan_data(a8[:10, :20], 2, 8, True, mixed)
+    exif_raise = ztxt(b"exif", z(b"abc"))   # a str in info["exif"]: getexif() raises, load_image() opens again
+    p8 = lambda *extra, trns=b"": png_of(ihdr(w, h, 8, 3), *extra, *([png_chunk(b"tRNS", trns)] if trns else []),
+                                         idat(zlib.compress(scan_data(idx8, 3, 8))))
+    dec = {
+        **{f"filter_{k}_rgb8": raw_png(a8, 2, 8, filters=(k,)) for k in range(1, 5)},
+        "filters_rgba16": raw_png(prng.integers(0, 65536, (h, w, 4)), 6, 16, filters=mixed),
+        "filters_rgb16": raw_png(prng.integers(0, 65536, (h, w, 3)), 2, 16, filters=mixed),
+        "filters_gray16": raw_png(prng.integers(0, 65536, (h, w)), 0, 16, filters=mixed),
+        "filters_gray_alpha8": raw_png(prng.integers(0, 256, (h, w, 2)), 4, 8, filters=mixed),
+        "filters_gray_alpha16": raw_png(prng.integers(0, 65536, (h, w, 2)), 4, 16, filters=mixed),
+        "filters_gray1": raw_png(prng.integers(0, 2, (h, w)), 0, 1, filters=mixed),
+        "filters_gray2": raw_png(prng.integers(0, 4, (h, w)), 0, 2, filters=mixed),
+        "filters_gray4": raw_png(prng.integers(0, 16, (h, w)), 0, 4, filters=mixed),
+        "filters_pal1": raw_png(prng.integers(0, 2, (h, w)), 3, 1, filters=mixed, extra=plte(6)),
+        "filters_pal2": raw_png(prng.integers(0, 4, (h, w)), 3, 2, filters=mixed, extra=plte(12)),
+        "filters_pal4": raw_png(idx4, 3, 4, filters=mixed, extra=plte(48)),
+        "filters_pal8": raw_png(idx8, 3, 8, filters=mixed, extra=plte(768)),
+        "adam7_filters_rgb8": raw_png(a8, 2, 8, True, mixed),
+        "adam7_rgba8": raw_png(prng.integers(0, 256, (h, w, 4)), 6, 8, True, mixed),
+        "adam7_gray_alpha16": raw_png(prng.integers(0, 65536, (h, w, 2)), 4, 16, True, mixed),
+        "adam7_gray1": raw_png(prng.integers(0, 2, (h, w)), 0, 1, True, mixed),
+        "adam7_gray2": raw_png(prng.integers(0, 4, (h, w)), 0, 2, True, mixed),
+        "adam7_gray4": raw_png(prng.integers(0, 16, (h, w)), 0, 4, True, mixed),
+        "adam7_pal2": raw_png(prng.integers(0, 4, (h, w)), 3, 2, True, mixed, plte(12)),
+        "adam7_pal4": raw_png(idx4, 3, 4, True, mixed, plte(48)),
+        **{f"adam7_{sw}x{sh}": raw_png(a8[:sh, :sw], 2, 8, True, mixed) for sw, sh in [(1, 1), (5, 3), (1, 9), (9, 1), (2, 2), (8, 8), (3, 7)]},
+        **{f"rgb8_{sw}x{sh}": raw_png(a8[:sh, :sw], 2, 8, filters=mixed) for sw, sh in [(1, 1), (1, 9), (9, 1)]},
+        "bad_filter_type": png_of(head, idat(zlib.compress(bytes(bad_filter)))),
+        # palettes
+        "pal_no_plte": raw_png(idx4, 3, 4),
+        "pal_short_plte": raw_png(idx4, 3, 4, extra=plte(20)),
+        "pal_plte_769": raw_png(idx8, 3, 8, extra=plte(769)),
+        "pal_plte_770": raw_png(idx8, 3, 8, extra=plte(770)),
+        "pal_plte_771": raw_png(idx8, 3, 8, extra=plte(771)),
+        "pal_two_plte": raw_png(idx4, 3, 4, extra=plte(48) + plte(30)),
+        "pal_plte_after_idat": png_insert(raw_png(idx4, 3, 4), plte(48), b"IEND"),
+        "plte_before_ihdr": png_of(plte(48), ihdr(w, h, 4, 3), idat(zlib.compress(scan_data(idx4, 3, 4)))),
+        # the zlib stream and the chunks that carry it
+        "idat_cut": png_of(head, idat(zs[:len(zs) // 2])),
+        "idat_cut_file": (png_of(head, idat(zs)))[:-12 - 4 - len(zs) // 2],
+        "idat_short_stream": png_of(head, idat(zlib.compress(stream[:10 * row]))),
+        "idat_short_stream_part_row": png_of(head, idat(zlib.compress(stream[:10 * row + 7]))),
+        "idat_extra_rows": png_of(head, idat(zlib.compress(stream + stream[:5 * row]))),
+        "idat_bad_adler": png_of(head, idat(zs[:-4] + bytes(4))),
+        "idat_no_adler": png_of(head, idat(zs[:-4])),
+        "idat_garbage_after": png_of(head, idat(zs + b"garbage")),
+        "idat_bad_header": png_of(head, idat(b"\x00\x00" + zs[2:])),
+        "idat_data_error": png_of(head, idat(zs[:40] + bytes(16) + zs[56:])),
+        "idat_stored": png_of(head, idat(zlib.compress(stream, 0))),
+        "idat_fixed_huffman": png_of(head, idat((lambda c: c.compress(stream) + c.flush())(zlib.compressobj(9, zlib.DEFLATED, 15, 9, zlib.Z_FIXED)))),
+        "idat_rle": png_of(head, idat((lambda c: c.compress(stream) + c.flush())(zlib.compressobj(9, zlib.DEFLATED, 15, 9, zlib.Z_RLE)))),
+        "idat_window_9": png_of(head, idat((lambda c: c.compress(stream) + c.flush())(zlib.compressobj(9, zlib.DEFLATED, 9)))),
+        "idat_sync_flush": png_of(head, idat(synced)),
+        "idat_one_byte_chunks": png_of(head, *(idat(zs[k:k + 1]) for k in range(len(zs)))),
+        "idat_zero_first": png_of(head, idat(b""), idat(zs)),
+        "idat_zero_middle": png_of(head, idat(zs[:50]), idat(b""), idat(zs[50:])),
+        "idat_bad_crc": png_of(head, idat(zs)[:-4] + bytes(4)),
+        "ddat_continuation": png_of(head, idat(zs[:50]), idat(zs[50:], b"DDAT")),
+        "ddat_before_idat": png_of(head, idat(zs[:50], b"DDAT"), idat(zs)),
+        "idat_after_end": png_of(head, idat(zs), idat(b"more")),
+        "idat_cut_after_end": png_of(head, idat(zs))[:-12] + struct.pack(">I", 99) + b"IDATabc",
+        "idat_len_past_eof": b"\x89PNG\r\n\x1a\n" + head + struct.pack(">I", len(zs) + 100) + b"IDAT" + zs,
+        "idat_len_past_eof_cut": b"\x89PNG\r\n\x1a\n" + head + struct.pack(">I", len(zs) + 100) + b"IDAT" + zs[:-30],
+        "big_one_idat": png_of(ihdr(300, 300, 8, 2), idat(zbig)),
+        "big_idat_70000": png_of(ihdr(300, 300, 8, 2), *(idat(zbig[k:k + 70000]) for k in range(0, len(zbig), 70000))),
+        "big_idat_65536": png_of(ihdr(300, 300, 8, 2), *(idat(zbig[k:k + 65536]) for k in range(0, len(zbig), 65536))),
+        # IHDR
+        "ihdr_short": png_of(png_chunk(b"IHDR", head[8:20]), idat(zs)),
+        "ihdr_long": png_of(png_chunk(b"IHDR", head[8:21] + b"xyz"), idat(zs)),
+        "ihdr_filter_method_1": png_of(ihdr(w, h, 8, 2, filt=1), idat(zs)),
+        "ihdr_compression_1": png_of(ihdr(w, h, 8, 2, comp=1), idat(zs)),
+        "ihdr_interlace_2": png_of(ihdr(w, h, 8, 2, interlace=2), idat(zlib.compress(scan_data(a8, 2, 8, True)))),
+        "ihdr_16_bit_palette": png_of(ihdr(w, h, 16, 3), idat(zs)),
+        "ihdr_depth_3": png_of(ihdr(w, h, 3, 0), idat(zs)),
+        "no_ihdr": png_of(idat(zs)),
+        "ihdr_zero_width": png_of(ihdr(0, h, 8, 2), idat(zs)),
+        "ihdr_twice": png_of(ihdr(10, 10, 8, 0), head, idat(zs)),
+        "ihdr_unknown_keeps_mode": png_of(head, ihdr(w, h, 16, 3), idat(zs)),
+        "ihdr_interlace_sticky": png_of(ihdr(w, h, 8, 2, interlace=1), head, idat(zlib.compress(scan_data(a8, 2, 8, True)))),
+        "ihdr_after_idat": png_insert(png_of(head, idat(zs)), ihdr(5, 5, 8, 0), b"IEND"),
+        "ihdr_after_idat_bad": png_insert(png_of(head, idat(zs)), ihdr(5, 5, 8, 0, filt=1), b"IEND"),
+        "ihdr_p_then_l": png_of(ihdr(w, h, 8, 3), plte(768), ihdr(w, h, 8, 0), idat(zlib.compress(scan_data(g8, 0, 8)))),
+        "ihdr_p_then_la": png_of(ihdr(w, h, 8, 3), plte(768), ihdr(w, h, 8, 4), idat(zlib.compress(scan_data(prng.integers(0, 256, (h, w, 2)), 4, 8)))),
+        "ihdr_p_then_rgb": png_of(ihdr(w, h, 8, 3), plte(768), head, idat(zs)),
+        "ihdr_p_then_l_771": png_of(ihdr(w, h, 8, 3), plte(771), ihdr(w, h, 8, 0), idat(zlib.compress(scan_data(g8, 0, 8)))),
+        "bomb": png_of(ihdr(20000, 20000, 8, 0), idat(zlib.compress(b""))),
+        "row_too_long": png_of(ihdr(33554425, 1, 16, 6), idat(zlib.compress(b""))),
+        # the other chunk handlers
+        "gama_short": png_insert(png_bytes(rgb), png_chunk(b"gAMA", b"\0\0\1"), b"IDAT"),
+        "gama_short_after": png_insert(png_bytes(rgb), png_chunk(b"gAMA", b"\0\0\1"), b"IEND"),
+        "chrm_31": png_insert(png_bytes(rgb), png_chunk(b"cHRM", bytes(31)), b"IDAT"),
+        "chrm_32": png_insert(png_bytes(rgb), png_chunk(b"cHRM", bytes(32)), b"IDAT"),
+        "chrm_0": png_insert(png_bytes(rgb), png_chunk(b"cHRM", b""), b"IDAT"),
+        "srgb_empty": png_insert(png_bytes(rgb), png_chunk(b"sRGB", b""), b"IDAT"),
+        "srgb_ok": png_insert(png_bytes(rgb), png_chunk(b"sRGB", b"\0"), b"IDAT"),
+        "phys_8": png_insert(png_bytes(rgb), png_chunk(b"pHYs", bytes(8)), b"IDAT"),
+        "phys_9": png_insert(png_bytes(rgb), png_chunk(b"pHYs", bytes(9)), b"IDAT"),
+        "iccp_ok": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc\0\0" + z(bytes(300))), b"IDAT"),
+        "iccp_method_1": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc\0\1" + z(bytes(300))), b"IDAT"),
+        "iccp_method_1_after": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc\0\1" + z(bytes(300))), b"IEND"),
+        "iccp_no_nul": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"\0icc"), b"IDAT"),
+        "iccp_no_nul_letter": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc"), b"IDAT"),
+        "iccp_name_only": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc\0"), b"IDAT"),
+        "iccp_empty": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b""), b"IDAT"),
+        "iccp_bad_zlib": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc\0\0\x78\x9c\xff\xff"), b"IDAT"),
+        "iccp_over_1mib": png_insert(png_bytes(rgb), png_chunk(b"iCCP", b"icc\0\0" + z(bytes((1 << 20) + 1))), b"IDAT"),
+        "trns_gray_1_byte": png_insert(png_bytes(gray), png_chunk(b"tRNS", b"\1"), b"IDAT"),
+        "trns_rgb_5_bytes": png_insert(png_bytes(rgb), png_chunk(b"tRNS", bytes(5)), b"IDAT"),
+        "trns_rgb_after_short": png_insert(png_bytes(rgb), png_chunk(b"tRNS", bytes(5)), b"IEND"),
+        "trns_rgba": png_insert(png_bytes(rgba), png_chunk(b"tRNS", b"\1"), b"IDAT"),
+        "trns_bilevel": png_insert(png_bytes(gray.convert("1")), png_chunk(b"tRNS", b"\0\1"), b"IDAT"),
+        "trns_gray16": png_insert(png_bytes(Image.fromarray(prng.integers(0, 600, (h, w), dtype=np.uint16))), png_chunk(b"tRNS", b"\1\2"), b"IDAT"),
+        "unknown_cut_before_idat": png_bytes(rgb)[:33] + struct.pack(">I", 99999) + b"abCDxyz",
+        "crc_cut_before_idat": png_bytes(rgb)[:33] + png_chunk(b"abCD", b"x")[:-2],
+        "end_before_idat": png_bytes(rgb)[:33],
+        "iend_before_idat": png_insert(png_bytes(rgb), png_chunk(b"IEND", b""), b"IDAT"),
+        # colour keys on P images at convert("RGB")
+        "pal_no_plte_key": p8(trns=b"\xff\0"),
+        "pal_no_plte_key_exif_raise": p8(exif_raise, trns=b"\xff\0"),
+        "pal_no_plte_key_newline_exif_raise": p8(exif_raise, trns=b"\0\n"),
+        "pal_no_plte_alphas_exif_raise": p8(exif_raise, trns=b"\x80\0"),
+        "pal_plte_key_exif_raise": p8(plte(768), exif_raise, trns=b"\xff\0"),
+        "pal_no_plte_key_after_exif_raise": png_insert(p8(exif_raise), png_chunk(b"tRNS", b"\0"), b"IEND"),
+        "rgb_key_then_p_16bit": png_of(head, png_chunk(b"tRNS", struct.pack(">HHH", 300, 1, 2)), ihdr(w, h, 8, 3), plte(48), idat(zlib.compress(scan_data(idx4, 3, 8)))),
+        "rgb_key_then_p_8bit": png_of(head, png_chunk(b"tRNS", struct.pack(">HHH", 3, 1, 2)), ihdr(w, h, 8, 3), plte(48), idat(zlib.compress(scan_data(idx4, 3, 8)))),
+        "rgb_key_then_p_full_used": png_of(head, png_chunk(b"tRNS", struct.pack(">HHH", 300, 1, 2)), ihdr(16, 16, 8, 3), plte(768),
+                                           idat(zlib.compress(scan_data(np.arange(256).reshape(16, 16), 3, 8)))),
+        "rgb_key_then_p_full_spare": png_of(head, png_chunk(b"tRNS", struct.pack(">HHH", 300, 1, 2)), ihdr(16, 16, 8, 3), plte(768),
+                                            idat(zlib.compress(scan_data(np.arange(256).reshape(16, 16) % 255, 3, 8)))),
+        "l_key_then_p_exif_raise": png_of(ihdr(w, h, 8, 0), png_chunk(b"tRNS", b"\1\2"), ihdr(w, h, 8, 3), exif_raise, idat(zlib.compress(scan_data(idx8, 3, 8)))),
+        # APNG: frame 0 only
+        "apng_default_image": png_of(head, actl(1), idat(zs), fctl(0, w, h), fdat(1, zs)),
+        "apng_frame_bbox": png_of(head, actl(2), fctl(0, 20, 10, 5, 4), idat(zlib.compress(sub)), fctl(1, w, h), fdat(2, zs)),
+        "apng_frame_bbox_adam7": png_of(ihdr(w, h, 8, 2, interlace=1), actl(1), fctl(0, 20, 10, 5, 4), idat(zlib.compress(sub7))),
+        "apng_fdat_only": png_of(head, actl(1), fctl(0, w, h), fdat(1, zs)),
+        "apng_idat_then_fdat": png_of(head, actl(1), fctl(0, w, h), idat(zs[:50]), fdat(1, zs[50:])),
+        "apng_fdat_bad_seq": png_of(head, actl(1), fctl(0, w, h), idat(zs[:50]), fdat(5, zs[50:])),
+        "apng_fdat_short": png_of(head, actl(1), fctl(0, w, h), idat(zs[:50]), png_chunk(b"fdAT", b"\0\0")),
+        "apng_bad_seq": png_of(head, actl(1), fctl(1, w, h), idat(zs)),
+        "apng_frame_outside": png_of(head, actl(1), fctl(0, w, h, 1, 0), idat(zs)),
+        "apng_fctl_short": png_of(head, actl(1), png_chunk(b"fcTL", bytes(25)), idat(zs)),
+        "apng_actl_short": png_of(head, png_chunk(b"acTL", bytes(7)), idat(zs)),
+        "apng_two_actl": png_of(head, actl(2), actl(2), idat(zs), fctl(0, w, h), fdat(1, zs)),
+        "apng_actl_zero": png_of(head, actl(0), idat(zs), fctl(0, w, h), fdat(1, zs)),
+        "apng_next_fctl_bad": png_of(head, actl(2), fctl(0, w, h), idat(zs), fctl(7, w, h), fdat(8, zs)),
+        "apng_zero_width_frame": png_of(head, actl(1), fctl(0, 0, h), idat(zs)),
+        "fctl_without_actl": png_of(head, fctl(0, 20, 10, 5, 4), idat(zlib.compress(sub))),
+        "fctl_after_idat_plain": png_of(head, idat(zs), fctl(0, w, h)),
+        "fctl_after_idat_bad_seq": png_of(head, idat(zs), fctl(3, w, h)),
+        "fdat_after_idat_plain": png_of(head, idat(zs), fdat(0, b"x")),
+        "fdat_first_without_fctl": png_of(head, actl(1), fdat(0, zs)),
+        # cases that tell a wrong port apart
+        "filter_4_edges": raw_png(content("edges", w, h, prng), 2, 8, filters=(4,)),
+        "filter_4_gradient": raw_png(content("gradient", w, h, prng), 2, 8, filters=(4,)),
+        "filter_4_steps": raw_png((np.arange(w * h * 3).reshape(h, w, 3) * 7 % 23 * 11).astype(np.uint8), 2, 8, filters=(4,)),
+        # a stored block that fills the first 64 KiB read exactly: the check value comes with the next read, after the
+        # last row, and is never looked at
+        "idat_bad_adler_past_64k": png_of(ihdr(808, 81, 8, 0), idat(b"\x78\x01\x01" + struct.pack("<HH", 65529, 65529 ^ 0xFFFF)
+                                                                    + scan_data(prng.integers(0, 256, (81, 808)), 0, 8) + bytes(4))),
+        "ihdr_p_then_l_plte_after": png_of(ihdr(w, h, 8, 3), plte(768), ihdr(w, h, 8, 0), idat(zlib.compress(scan_data(g8, 0, 8))),
+                                           ihdr(w, h, 8, 3), plte(768)),
+        "bomb_edge": png_of(ihdr(1, 178956971, 8, 0), idat(zlib.compress(b"\0\x80"))),
+    }
+    for name, data in dec.items():
+        emit("decode_png", save(name + ".png", data))
 
     def jpeg(im, **kw):
         b = io.BytesIO()

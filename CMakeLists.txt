@@ -34,14 +34,61 @@ set_target_properties(jpeg_pinned PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES ${JPEG_PREFIX}/include)
 add_dependencies(jpeg_pinned libjpeg_turbo)
 
+# PNG the same way: Pillow inflates the image data with the zlib-ng its wheel bundles, and the text chunks with Python's
+# zlib module. Both releases of the reference environment, built from their unmodified source archives; zlib-ng with
+# its own API (zng_*), so the two link side by side.
+set(ZLIB_PREFIX ${CMAKE_BINARY_DIR}/zlib)
+ExternalProject_Add(zlib_src
+    URL ${CMAKE_SOURCE_DIR}/third_party/zlib-1.3.2.tar.gz
+    URL_HASH SHA256=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
+    PREFIX ${ZLIB_PREFIX}
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${ZLIB_PREFIX} -DCMAKE_INSTALL_LIBDIR=lib
+               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+               -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_STATIC=ON -DZLIB_BUILD_TESTING=OFF
+    BUILD_BYPRODUCTS ${ZLIB_PREFIX}/lib/libz.a
+)
+file(MAKE_DIRECTORY ${ZLIB_PREFIX}/include)
+add_library(zlib_pinned STATIC IMPORTED GLOBAL)
+set_target_properties(zlib_pinned PROPERTIES
+    IMPORTED_LOCATION ${ZLIB_PREFIX}/lib/libz.a
+    INTERFACE_INCLUDE_DIRECTORIES ${ZLIB_PREFIX}/include)
+add_dependencies(zlib_pinned zlib_src)
+
+set(ZLIBNG_PREFIX ${CMAKE_BINARY_DIR}/zlib-ng)
+ExternalProject_Add(zlibng_src
+    URL ${CMAKE_SOURCE_DIR}/third_party/zlib-ng-2.3.3.tar.gz
+    URL_HASH SHA256=f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1
+    PREFIX ${ZLIBNG_PREFIX}
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${ZLIBNG_PREFIX} -DCMAKE_INSTALL_LIBDIR=lib
+               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+               -DBUILD_SHARED_LIBS=OFF -DZLIB_COMPAT=OFF -DBUILD_TESTING=OFF -DWITH_GZFILEOP=OFF
+    BUILD_BYPRODUCTS ${ZLIBNG_PREFIX}/lib/libz-ng.a
+)
+file(MAKE_DIRECTORY ${ZLIBNG_PREFIX}/include)
+add_library(zlibng_pinned STATIC IMPORTED GLOBAL)
+set_target_properties(zlibng_pinned PROPERTIES
+    IMPORTED_LOCATION ${ZLIBNG_PREFIX}/lib/libz-ng.a
+    INTERFACE_INCLUDE_DIRECTORIES ${ZLIBNG_PREFIX}/include)
+add_dependencies(zlibng_pinned zlibng_src)
+
+# Pillow's own C code for PNG pixels, unchanged, built without Python (core/pillow stands in for Python.h and zlib.h)
+set(PIL_DIR ${CMAKE_SOURCE_DIR}/third_party/pillow-12.3.0/libImaging)
+add_library(pillow_core STATIC core/pillow/pil.c
+    ${PIL_DIR}/ZipDecode.c ${PIL_DIR}/Unpack.c ${PIL_DIR}/UnpackYCC.c ${PIL_DIR}/Convert.c ${PIL_DIR}/ConvertYCbCr.c
+    ${PIL_DIR}/Copy.c ${PIL_DIR}/Storage.c ${PIL_DIR}/Palette.c ${PIL_DIR}/Mode.c)
+target_include_directories(pillow_core PRIVATE core/pillow ${PIL_DIR})
+target_compile_definitions(pillow_core PRIVATE HAVE_LIBZ)
+target_link_libraries(pillow_core PRIVATE zlibng_pinned)
+add_dependencies(pillow_core zlibng_src)
+
 # host code; what runs the model (enc_*, engine) calls backend ops and is built with the backend below
 file(GLOB CORE_SRC CONFIGURE_DEPENDS core/*.cpp)
 list(FILTER CORE_SRC EXCLUDE REGEX "/core/(enc_|engine|dec\\.)")
 add_library(eng_core STATIC ${CORE_SRC})
-target_include_directories(eng_core PUBLIC core third_party)
+target_include_directories(eng_core PUBLIC core)
 target_compile_options(eng_core PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(eng_core PUBLIC jpeg_pinned)
-add_dependencies(eng_core libjpeg_turbo)
+target_link_libraries(eng_core PUBLIC jpeg_pinned zlib_pinned pillow_core)
+add_dependencies(eng_core libjpeg_turbo zlib_src)
 
 # the GPU backend of this platform
 if(APPLE)
@@ -56,8 +103,19 @@ else()
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
+        # the GPU of this machine; CMake before 3.24 has no "native", so it takes the driver's answer
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            set(CMAKE_CUDA_ARCHITECTURES 89)
+            execute_process(COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+                            OUTPUT_VARIABLE cap OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            string(REGEX REPLACE "\n.*" "" cap "${cap}")
+            string(REPLACE "." "" cap "${cap}")
+            if(NOT cap MATCHES "^[0-9]+$")
+                message(FATAL_ERROR "no GPU found: set CMAKE_CUDA_ARCHITECTURES")
+            elseif(CMAKE_VERSION VERSION_LESS 3.24)
+                set(CMAKE_CUDA_ARCHITECTURES ${cap})
+            else()
+                set(CMAKE_CUDA_ARCHITECTURES native)
+            endif()
         endif()
         enable_language(CUDA)
         set(CMAKE_CUDA_STANDARD 17)

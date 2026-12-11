@@ -303,7 +303,7 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0, detail
             return rh, rw
         return f
 
-    # the position tables as the code used them; files only for the tile call, where they are resized
+    # the position tables as the code used them; files only where they are resized (tiles, views other than 1024)
     def table(fn, name, keep=lambda: True):
         def make(orig):
             def f(*a):
@@ -313,7 +313,7 @@ def install_hooks(model, rec, detail_blocks, detail_tiles, stage_tiles=0, detail
                 rec.call({"view": st["pfx"][:-1] or "global", "table": nm, "fn": fn,
                           "args": [list(x.shape) if hasattr(x, "shape") else x for x in a],
                           "returned": list(out.shape), "interpolate": st["interp"][n0:]})
-                if st["pfx"] and keep():
+                if (st["pfx"] or len(st["interp"]) > n0) and keep():
                     rec.put(st["pfx"] + nm, out)
                 return out
             return f

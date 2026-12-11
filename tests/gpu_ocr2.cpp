@@ -17,6 +17,17 @@ int main(int argc, char ** argv) {
 
     ocr_params p = engine_defaults(e);
     CHECK(p.mode.image_size == 768 && p.mode.crop_mode && p.guard.n == 35);
+    {   // DeepSeek-OCR's views of 512, 640 and 1280 are not this model's
+        ocr_params q = p;
+        ocr_result r;
+        CHECK(!engine_mode(e, "tiny", q, err) && !engine_mode(e, "small", q, err) && !engine_mode(e, "large", q, err));
+        CHECK(engine_mode(e, "base", q, err) && q.mode.image_size == 1024 && engine_mode(e, "gundam", q, err) && q.mode.image_size == 768);
+        q.mode = { 640, 640, false };
+        image_u8 img;
+        img.w = img.h = 64;
+        img.px.assign(64 * 64 * 3, 255);
+        CHECK(!engine_ocr(e, img, q, r, err));
+    }
     p.prompt = "<image>\nFree OCR. ";
     p.guard.n = 0;
     p.max_new_tokens = 2048;

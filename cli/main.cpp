@@ -1,10 +1,11 @@
-// ocr <image>... --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n]
+// ocr <image>... --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n]
 //     [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]
 // ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one document a line from
 // stdin (image paths separated by tabs) and answers each with "@@page <bytes>\n" and the text, so a caller can time
 // a warm page from outside.
 // Several images are the pages of one document; Unlimited-OCR and Unlimited-OCR-2 take them. --mode auto tiles a
-// single page and gives several pages one view each; --guard-window sets the window of one page and of several.
+// single page and gives several pages one view each; tiny, small and large are DeepSeek-OCR's only. --guard-window
+// sets the window of one page and of several.
 // Unlimited-OCR: several pages with --mode gundam are refused; the cache grows to the document unless --ctx sets
 // it; --plain gives several pages as the release's result.md, without the pictures.
 // Unlimited-OCR-2: --ctx sets the positions of the document (default 32768); --max-page-tokens and --no-page-guard
@@ -52,13 +53,13 @@ int main(int argc, char ** argv) {
         else if (a == "--serve") serve = true;
         else if (a == "--mode") {
             mode = val();
-            if (mode != "auto" && mode != "base" && mode != "gundam") { fprintf(stderr, "unknown mode %s\n", mode.c_str()); return 2; }
+            if (mode != "auto" && mode != "tiny" && mode != "small" && mode != "base" && mode != "large" && mode != "gundam") { fprintf(stderr, "unknown mode %s\n", mode.c_str()); return 2; }
         }
         else if (a[0] != '-') images.push_back(a);
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if ((images.empty() && !serve) || lm.empty() || mmproj.empty() || ctx < 0) {
-        fprintf(stderr, "usage: %s <image>... | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|gundam|base] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
+        fprintf(stderr, "usage: %s <image>... | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
         return 2;
     }
     engine * e = engine_open(lm, mmproj, (uint32_t) ctx, err, kv_f16);
@@ -67,8 +68,7 @@ int main(int argc, char ** argv) {
     if (unl2 && plain) { fprintf(stderr, "--plain is not available for this model: its output is layout blocks\n"); engine_close(e); return 2; }
     ocr_params p = engine_defaults(e);
     if (!prompt.empty()) p.prompt = p.prompt_pages = prompt;
-    if (mode == "base") p.mode = { 1024, 1024, false };
-    if (!mode.empty()) p.pages = mode == "auto" ? PAGES_AUTO : mode == "gundam" ? PAGES_TILES : PAGES_BASE;
+    if (!mode.empty() && !engine_mode(e, mode, p, err)) { fprintf(stderr, "%s\n", err.c_str()); engine_close(e); return 2; }
     if (guard >= 0) p.guard.n = guard;
     if (guard_window >= 0) p.guard.window = p.guard_window_pages = guard_window;
     if (max_tokens >= 0) p.max_new_tokens = max_tokens;

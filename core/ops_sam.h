@@ -24,7 +24,7 @@ void op_sam_qkv_split(gpu * g, gbuf x, gweight bias, gbuf q, gbuf k, gbuf v, uin
 
 // The decomposed relative position terms of windows of side x side tokens, from q as split and the f32 tables
 // [2 side - 1][64]: rel_h[n_win][heads][side * side][side] at (query, key row kh) = q . tab_h[qh - kh + side - 1],
-// rel_w the same over the columns. 5 <= side <= 64.
+// rel_w the same over the columns. 5 <= side <= 80.
 void op_sam_rel_pos(gpu * g, gbuf q, gweight tab_h, gweight tab_w, gbuf rel_h, gbuf rel_w, uint32_t n_win, uint32_t side, uint32_t heads);
 
 // y[n_win * side * side][heads * 64] = softmax(q k^T * scale + rel_h[key row] + rel_w[key column]) v per window and

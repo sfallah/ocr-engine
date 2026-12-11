@@ -1,7 +1,7 @@
 #include "image.h"
+#include "png.h"
 
 #include <algorithm>
-#include <climits>
 #include <cmath>
 #include <csetjmp>
 #include <cstdio>
@@ -15,15 +15,6 @@
 #ifndef LIBJPEG_TURBO_VERSION
 #error "libjpeg-turbo is required: other libjpeg implementations do not decode to the pixels PIL gets"
 #endif
-
-#define STB_IMAGE_IMPLEMENTATION
-#define STB_IMAGE_STATIC
-#define STBI_ONLY_PNG
-#define STBI_NO_STDIO
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#include "stb_image.h"
-#pragma GCC diagnostic pop
 
 namespace eng {
 
@@ -135,45 +126,20 @@ bool decode_jpeg(const std::vector<uint8_t> & data, image_u8 & img, std::string 
     return true;
 }
 
-bool decode_png(const std::vector<uint8_t> & data, image_u8 & img, std::string & err) {
-    const int len = (int) std::min(data.size(), (size_t) INT_MAX);
-    int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(data.data(), len, &w, &h, &comp) || (int64_t) w * h > max_pixels) {
-        err = "unsupported PNG";
-        return false;
-    }
-    const size_t count = (size_t) w * h;
-    img.px.resize(count * 3);
-    if (comp == 1 && stbi_is_16_bit_from_memory(data.data(), len)) {
-        // PIL opens 16-bit gray as I;16, and its conversion to RGB saturates at 255 instead of scaling
-        stbi_us * p = stbi_load_16_from_memory(data.data(), len, &w, &h, &comp, 1);
-        if (!p) { err = stbi_failure_reason(); return false; }
-        for (size_t i = 0; i < count; i++) img.px[3 * i] = img.px[3 * i + 1] = img.px[3 * i + 2] = (uint8_t) std::min<int>(p[i], 255);
-        stbi_image_free(p);
-    } else {
-        stbi_uc * p = stbi_load_from_memory(data.data(), len, &w, &h, &comp, 3);
-        if (!p) { err = stbi_failure_reason(); return false; }
-        memcpy(img.px.data(), p, count * 3);
-        stbi_image_free(p);
-    }
-    img.w = w;
-    img.h = h;
-    return true;
-}
+} // namespace
 
-// Orientation tag of the first IFD of an EXIF block: -1 if there is none, 0 if PIL fails on the block and so
-// leaves the image as it is
+// Orientation tag of the first IFD of an EXIF block
 int exif_orientation(const uint8_t * p, size_t n) {
     while (n >= 6 && memcmp(p, "Exif\0\0", 6) == 0) { p += 6; n -= 6; }
     if (n == 0) return -1;
-    if (n < 8) return 0;
+    if (n < 8) return -2;
     const bool le = p[0] == 'I';
     auto rd = [&](size_t at, int bytes) {
         uint32_t v = 0;
         for (int i = 0; i < bytes; i++) v |= (uint32_t) p[at + i] << (8 * (le ? i : bytes - 1 - i));
         return v;
     };
-    if (p[0] != p[1] || (p[0] != 'I' && p[0] != 'M') || rd(2, 2) != 42) return 0;
+    if (p[0] != p[1] || (p[0] != 'I' && p[0] != 'M') || rd(2, 2) != 42) return -2;
     const size_t ifd = rd(4, 4);
     if (ifd > n - 2) return -1;
     const size_t count = rd(ifd, 2);
@@ -184,12 +150,13 @@ int exif_orientation(const uint8_t * p, size_t n) {
         const int unit = type == 3 ? 2 : type == 4 ? 4 : 0;
         const uint64_t size = (uint64_t) unit * rd(e + 4, 4);
         const uint64_t at = size > 4 ? rd(e + 8, 4) : e + 8;
-        return size == 0 || at + size > n ? -1 : (int) rd((size_t) at, unit);
+        if (size == 0 || at + size > n) return -1;
+        const uint32_t v = rd((size_t) at, unit);
+        return v > 8 ? 9 : (int) v;   // past 8 nothing turns
     }
     return -1;
 }
 
-// The match of PIL's tiff:Orientation(="|>)([0-9]) in an XMP packet, 0 if there is none
 int xmp_orientation(const uint8_t * p, size_t n) {
     const std::string_view s((const char *) p, n), key = "tiff:Orientation";
     for (size_t at = s.find(key); at != s.npos; at = s.find(key, at + 1)) {
@@ -202,45 +169,30 @@ int xmp_orientation(const uint8_t * p, size_t n) {
     return 0;
 }
 
-// What PIL's getexif() reports: the EXIF tag (JPEG APP1, PNG eXIf), else the XMP packet (APP1, uncompressed iTXt)
-int find_orientation(const std::vector<uint8_t> & d, bool png) {
-    static const char itxt[] = "XML:com.adobe.xmp\0";   // keyword, its terminator, compression flag 0
+namespace {
+
+// What PIL's getexif() reports for a JPEG: the EXIF tag (APP1), else the XMP packet (APP1)
+int find_orientation(const std::vector<uint8_t> & d) {
     static const char xap[] = "http://ns.adobe.com/xap/1.0/";
     const uint8_t * p = d.data(), * exif = nullptr, * xmp = nullptr;
     const size_t n = d.size();
     size_t exif_n = 0, xmp_n = 0;
-    if (png) {
-        for (size_t i = 8; i + 12 <= n;) {
-            const size_t len = (size_t) p[i] << 24 | p[i + 1] << 16 | p[i + 2] << 8 | p[i + 3];
-            if (len > n - i - 12) break;
-            const uint8_t * s = p + i + 8;
-            if (memcmp(s - 4, "eXIf", 4) == 0) {
-                exif = s;
-                exif_n = len;
-            } else if (memcmp(s - 4, "iTXt", 4) == 0 && len > sizeof(itxt) && memcmp(s, itxt, sizeof(itxt)) == 0) {
-                xmp = s + sizeof(itxt);
-                xmp_n = len - sizeof(itxt);
-            }
-            i += 12 + len;
+    for (size_t i = 2; i + 4 <= n && p[i] == 0xFF && p[i + 1] != 0xDA;) {
+        if (p[i + 1] == 0xFF) { i++; continue; }
+        const size_t len = (size_t) p[i + 2] << 8 | p[i + 3];
+        if (len < 2 || len > n - i - 2) break;
+        const uint8_t * s = p + i + 4;
+        if (p[i + 1] == 0xE1 && !exif && len >= 8 && memcmp(s, "Exif\0\0", 6) == 0) {
+            exif = s;
+            exif_n = len - 2;
+        } else if (p[i + 1] == 0xE1 && len - 2 >= sizeof(xap) && memcmp(s, xap, sizeof(xap)) == 0) {
+            xmp = s + sizeof(xap);
+            xmp_n = len - 2 - sizeof(xap);
         }
-    } else {
-        for (size_t i = 2; i + 4 <= n && p[i] == 0xFF && p[i + 1] != 0xDA;) {
-            if (p[i + 1] == 0xFF) { i++; continue; }
-            const size_t len = (size_t) p[i + 2] << 8 | p[i + 3];
-            if (len < 2 || len > n - i - 2) break;
-            const uint8_t * s = p + i + 4;
-            if (p[i + 1] == 0xE1 && !exif && len >= 8 && memcmp(s, "Exif\0\0", 6) == 0) {
-                exif = s;
-                exif_n = len - 2;
-            } else if (p[i + 1] == 0xE1 && len - 2 >= sizeof(xap) && memcmp(s, xap, sizeof(xap)) == 0) {
-                xmp = s + sizeof(xap);
-                xmp_n = len - 2 - sizeof(xap);
-            }
-            i += 2 + len;
-        }
+        i += 2 + len;
     }
     const int o = exif ? exif_orientation(exif, exif_n) : -1;
-    return o >= 0 ? o : xmp ? xmp_orientation(xmp, xmp_n) : 0;
+    return o == -2 ? 0 : o >= 0 ? o : xmp ? xmp_orientation(xmp, xmp_n) : 0;
 }
 
 // The transposition PIL's exif_transpose() applies for orientations 2 to 8
@@ -387,12 +339,13 @@ bool image_load(const std::string & path, image_u8 & img, std::string & err, boo
     const bool png = data.size() >= 8 && memcmp(data.data(), "\x89PNG\r\n\x1a\n", 8) == 0;
     const bool jpeg = data.size() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
     image_u8 out;
+    int o = 0;
     std::string why = "not a PNG or JPEG file";
-    if (!(png ? decode_png(data, out, why) : (jpeg && decode_jpeg(data, out, why)))) {
+    if (png ? !png_read(data, orient, out, o, why) : !(jpeg && decode_jpeg(data, out, why))) {
         err = path + ": " + why;
         return false;
     }
-    if (orient) apply_orientation(out, find_orientation(data, png));
+    if (orient) apply_orientation(out, png ? o : find_orientation(data));
     img = std::move(out);
     return true;
 }
@@ -456,6 +409,16 @@ void image_grid(int w, int h, int & cols, int & rows, int min_tiles, int max_til
 
 void image_normalize(const image_u8 & src, float * dst) {
     normalize(src, 0, 0, src.w, src.h, dst);
+}
+
+bool image_mode_named(const std::string & name, bool all_views, int tile, image_mode & mode) {
+    static const struct { const char * name; int size; bool all; } views[] = {
+        { "tiny", 512, true }, { "small", 640, true }, { "base", 1024, false }, { "large", 1280, true } };
+    if (name == "gundam") { mode = { 1024, tile, true }; return true; }
+    for (const auto & v : views) {
+        if (name == v.name && (all_views || !v.all)) { mode = { v.size, v.size, false }; return true; }
+    }
+    return false;
 }
 
 // tile_size is the default of the release's dynamic_preprocess(), which infer() does not override. In infer() a

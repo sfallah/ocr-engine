@@ -91,11 +91,11 @@ static bool case_normalize(std::istringstream & in) {
     return same_f32(v, out_rel, 3, src.w);
 }
 
-static bool case_decode(std::istringstream & in) {
+static bool case_decode(std::istringstream & in, bool orient) {
     std::string path, ref, err;
     in >> path >> ref;
     image_u8 img;
-    const bool ok = image_load(at(path), img, err);
+    const bool ok = image_load(at(path), img, err, orient);
     return ref == "error" ? !ok : ok && same_u8(img, ref);
 }
 
@@ -131,8 +131,8 @@ int main(int argc, char ** argv) {
         else if (op == "pad") record(group, case_pad(in), line);
         else if (op.compare(0, 8, "pipeline") == 0) record(group, case_pipeline(in), line);
         else if (op == "normalize") record(group, case_normalize(in), line);
-        else if (op == "decode_xfail") record(group, !case_decode(in), line + " (no longer differs: make it a decode case)");
-        else if (op.compare(0, 6, "decode") == 0) record(group, case_decode(in), line);
+        else if (op == "decode_xfail") record(group, !case_decode(in, true), line + " (no longer differs: make it a decode case)");
+        else if (op.compare(0, 6, "decode") == 0) record(group, case_decode(in, op != "decode_png_plain"), line);
         else record(group, false, line);
     }
 
@@ -166,6 +166,20 @@ int main(int argc, char ** argv) {
     CHECK(!image_preprocess(image_u8(), image_mode(), v, err));
     CHECK(!image_resize(img, 0, 8, same, err));
     CHECK(image_resize(img, 5, 3, img, err) && img.w == 5 && img.h == 3 && img.px == std::vector<uint8_t>(5 * 3 * 3, 200));
+
+    // the modes of DeepSeek-OCR's HF model card; the other models have base and gundam only
+    const auto named = [](const char * name, bool all, int tile, image_mode want) {
+        image_mode m = { 1, 1, false };
+        return image_mode_named(name, all, tile, m) && m.base_size == want.base_size && m.image_size == want.image_size &&
+               m.crop_mode == want.crop_mode;
+    };
+    image_mode m;
+    CHECK(named("tiny", true, 640, { 512, 512, false }) && named("small", true, 640, { 640, 640, false }));
+    CHECK(named("base", true, 640, { 1024, 1024, false }) && named("large", true, 640, { 1280, 1280, false }));
+    CHECK(named("gundam", true, 640, { 1024, 640, true }));
+    CHECK(named("base", false, 768, { 1024, 1024, false }) && named("gundam", false, 768, { 1024, 768, true }));
+    CHECK(!image_mode_named("tiny", false, 768, m) && !image_mode_named("small", false, 640, m) && !image_mode_named("large", false, 640, m));
+    CHECK(!image_mode_named("auto", true, 640, m) && !image_mode_named("Tiny", true, 640, m) && !image_mode_named("", true, 640, m));
 
     for (const auto & g : groups) printf("  %-13s %5d cases, %d failed\n", g.first.c_str(), g.second.first, g.second.second);
     return test_result("image");

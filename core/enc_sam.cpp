@@ -125,9 +125,9 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
         v.side = sv.size / s.patch.stride;
         v.max_n = sv.max_n;
         v.chunk = keep_stages ? v.max_n : std::min(v.max_n, chunk);
-        if (sv.size % s.patch.stride || v.side < s.win || v.side > 64 || !v.max_n) {
+        if (sv.size % s.patch.stride || v.side < s.win || v.side > 80 || !v.max_n) {
             err = "SAM: cannot be set up for views of " + std::to_string(sv.size) + " x " + std::to_string(sv.size)
-                + " pixels (grids of at most 64 x 64 tokens, not smaller than a window)";
+                + " pixels (grids of at most 80 x 80 tokens, not smaller than a window)";
             return false;
         }
         if (v.side != stored.side) {

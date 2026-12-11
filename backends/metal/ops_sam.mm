@@ -51,7 +51,7 @@ void op_sam_qkv_split(gpu * g, gbuf x, gweight bias, gbuf q, gbuf k, gbuf v, uin
 }
 
 void op_sam_rel_pos(gpu * g, gbuf q, gweight tab_h, gweight tab_w, gbuf rel_h, gbuf rel_w, uint32_t n_win, uint32_t side, uint32_t heads) {
-    require(tab_h.type == TENSOR_F32 && tab_w.type == TENSOR_F32 && side >= 5 && side <= 64, "op_sam_rel_pos: f32 tables and 5 <= side <= 64 only");
+    require(tab_h.type == TENSOR_F32 && tab_w.type == TENSOR_F32 && side >= 5 && side <= 80, "op_sam_rel_pos: f32 tables and 5 <= side <= 80 only");
     id<MTLComputeCommandEncoder> e = metal_encoder(g);
     const SamRelArgs a = { side, heads };
     [e setBytes:&a length:sizeof a atIndex:0];

@@ -17,6 +17,11 @@ int main(int argc, char ** argv) {
     const ocr_params p = engine_defaults(e);
     CHECK(p.prompt == "<image>document parsing." && p.guard.n == 35 && p.guard.window == 128);
     CHECK(p.prompt_pages == "<image>Multi page parsing." && p.guard_window_pages == 1024);
+    {   // DeepSeek-OCR's views of 512, 640 and 1280 are not this model's
+        ocr_params q = p;
+        CHECK(!engine_mode(e, "tiny", q, err) && !engine_mode(e, "small", q, err) && !engine_mode(e, "large", q, err));
+        CHECK(engine_mode(e, "base", q, err) && q.pages == PAGES_BASE && engine_mode(e, "auto", q, err) && q.mode.crop_mode);
+    }
     image_u8 test1;
     std::vector<int32_t> test1_ids;
 

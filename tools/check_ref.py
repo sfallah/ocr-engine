@@ -268,7 +268,10 @@ def lm_stages(hf, L, n_ref=None):
 
 def build_stages(hf, V, L, n_ref=None):
     """single view: name of an HF dump -> function computing it with the reference from the HF dump of its input"""
-    S = vision_stages(hf, V)
+    S = {}
+    if hf.has('sam_pos_embed'):   # a view of another size than 1024: its resized tables
+        S = table_stages(hf, V, hf.shape('sam_patch_embed')[1], hf.shape('clip_embeddings')[1], '')
+    S.update(vision_stages(hf, V))
     S['image_embeds'] = lambda: R.image_sequence(hf('proj_out'), V)
     if hf.has('image_newline'):
         S['image_newline'] = lambda: V('v.image_newline')
@@ -300,18 +303,18 @@ def tile_stages(hf, V, L, cols, rows, n_ref=None):
     return S
 
 
-def table_stages(hf, V, grid, n_clip):
-    """the position tables of the tile pass against the ones HF used"""
+def table_stages(hf, V, grid, n_clip, pre='tile_'):
+    """the position tables of the tile pass (or of a resized single view, pre '') against the ones HF used"""
     S = {}
-    S[hf.sam_pos] = lambda: R.sam_pos_table(V, grid)
+    S[pre + 'sam_pos_embed'] = lambda: R.sam_pos_table(V, grid)
     for i in range(R.sam_n_blocks(V)):
         for a in 'hw':
-            name = hf.rel_pos.format(i=i, a=a)
+            name = pre + f'sam_block_{i:02d}_rel_pos_{a}'
             if hf.has(name):
                 S[name] = lambda i=i, a=a, name=name: rel_pos_lookup(
                     R.sam_rel_pos_table(V(f'v.sam.blk.{i}.attn.pos_{a}.weight'), hf.shape(name)[0]))
     if n_clip is not None:
-        S[hf.clip_pos] = lambda: R.clip_pos_table(V, n_clip)
+        S[pre + 'clip_pos_embed'] = lambda: R.clip_pos_table(V, n_clip)
     return S
 
 
@@ -364,12 +367,39 @@ def check(hf, V, L, tol, e2e, out_dir):
         index[name] = len(rows)
         rows.append([name, 'x'.join(map(str, want.shape)), r, m, None, None])
         print(f'  [{time.time() - t0:6.1f}s] {name:28s} rel L2 {r:.3e}  max abs {m:.3e}', flush=True)
-        if name == 'logits_teacher_forced':
-            stage_argmax, hf_argmax = int((ref.argmax(-1) == gen).sum()), int((want.argmax(-1) == gen).sum())
+        if name == 'logits_teacher_forced':     # the dump has the first rows only on long pages
+            nl = want.shape[0]
+            stage_argmax, hf_argmax = int((ref.argmax(-1) == gen[:nl]).sum()), int((want.argmax(-1) == gen[:nl]).sum())
     moe = [i for i in range(n_lm) if not R.lm_is_dense(L, i)]
     route = {i: routing(lm_layer_input(hf, L, i), L, i) for i in moe}
     notes.append(f'MoE layers {moe[0]}..{moe[-1]}, smallest gap between the 6th and 7th router probability: '
                  + ' '.join(f'{route[i][1].min():.1e}' for i in moe))
+    excused = set()
+    for i in moe:
+        name = f'lm_layer_{i:02d}_out'
+        at = np.nonzero(route[i][1] < TIE)[0]
+        if rows[index[name]][2] <= tol or not len(at):
+            continue
+        # the 7th expert in place of the 6th at the near ties: the pick fp32 rounding may have made in HF
+        ids = route[i][0].copy()
+        for t in at:
+            o = np.argsort(route[i][2][t])[::-1]
+            ids[t] = np.sort(np.r_[o[:R.MOE_TOP_K - 1], o[R.MOE_TOP_K]])
+        r, m = err(lm_layer_with_experts(lm_layer_input(hf, L, i), L, i, ids), hf.raw(name))
+        notes.append(f'{name}: 6th and 7th router probability within {TIE:.0e} at positions {" ".join(map(str, at))}; '
+                     f'with the 7th expert there rel L2 {r:.3e}, max abs {m:.3e}')
+        if r <= tol:
+            excused.add(name)
+    sam_over = [n for n in S if n.startswith('sam_block_') and rows[index[n]][2] > tol]
+    if sam_over:
+        # HF sums the global attention in float32; over many keys that rounding alone passes the tolerance
+        core = R.sam_attn_core
+        f32 = lambda *a: core(*(x.astype(np.float32) for x in a)).astype(np.float64)
+        with patched(sam_attn_core=f32):
+            as_hf = {n: err(S[n](), hf.raw(n))[0] for n in sam_over}
+        notes.append('SAM attention summed in float32 as HF does, per stage as shipped -> rounded: '
+                     + '; '.join(f'{n} {rows[index[n]][2]:.1e} -> {e:.1e}' for n, e in as_hf.items()))
+        excused |= {n for n, e in as_hf.items() if e <= tol}
     notes.append('output.weight bitwise equal to token_embd.weight: %s' % np.array_equal(
         np.asarray(L.t['output.weight'].data), np.asarray(L.t['token_embd.weight'].data)))
 
@@ -381,7 +411,8 @@ def check(hf, V, L, tol, e2e, out_dir):
         tr['sam_block_00_in'] = R.sam_add_pos(tr['sam_patch_embed'], V)
         tr['lm_inputs_embeds'] = R.lm_inputs(hf('prompt_token_ids'), hf('images_seq_mask'), img, L)
         x0 = np.concatenate([tr['lm_inputs_embeds'], R.lm_token_embd(gen[:-1], L)])
-        logits = tr['logits_teacher_forced'] = R.lm_head(R.decode(x0, L, tr)[n_prompt - 1:], L)
+        logits = R.lm_head(R.decode(x0, L, tr)[n_prompt - 1:], L)
+        tr['logits_teacher_forced'] = logits[:nl]
         for name, ref in tr.items():
             r, m = err(ref, hf.raw(name))
             rows[index[name]][4:] = [r, m]
@@ -396,23 +427,25 @@ def check(hf, V, L, tol, e2e, out_dir):
                      f'per MoE layer: ' + ' '.join(map(str, flips)))
 
     fmt = lambda v: '         -' if v is None else f'{v:10.3e}'
-    lines = ['reference (float64 numpy, GGUF weights) against the HF fp32 dumps of v1-test1-view',
+    case = os.path.basename(os.path.normpath(hf.d))
+    lines = [f'reference (float64 numpy, GGUF weights) against the HF fp32 dumps of {case}',
              f'vision {os.path.basename(V.path)}   language model {os.path.basename(L.path)}',
              '',
              f'{"stage":30s} {"shape":>18s}   {"per-stage":^21s}   {"end-to-end":^21s}',
              f'{"":30s} {"":>18s}   {"rel L2":>10s} {"max abs":>10s}   {"rel L2":>10s} {"max abs":>10s}']
     for name, shape, r, m, er, em in rows:
-        lines.append(f'{name:30s} {shape:>18s}   {fmt(r)} {fmt(m)}   {fmt(er)} {fmt(em)}' + ('   > tol' if r > tol else ''))
+        lines.append(f'{name:30s} {shape:>18s}   {fmt(r)} {fmt(m)}   {fmt(er)} {fmt(em)}'
+                     + ('   > tol (rounding, see below)' if name in excused else '   > tol' if r > tol else ''))
     worst = max(rows, key=lambda x: x[2])
-    bad = [x[0] for x in rows if x[2] > tol]
+    bad = [x[0] for x in rows if x[2] > tol and x[0] not in excused]
     lines += ['',
               f'per-stage tolerance (rel L2) {tol:.1e}; worst stage {worst[0]} at {worst[2]:.3e}; '
               f'over tolerance: {", ".join(bad) or "none"}',
-              f'argmax of the teacher-forced logits equal to the generated id: HF dump {hf_argmax}/{n_gen}, '
-              f'per-stage {stage_argmax}/{n_gen}, end to end ' + ('not run' if e2e_argmax is None else f'{e2e_argmax}/{n_gen}')]
+              f'argmax of the teacher-forced logits equal to the generated id: HF dump {hf_argmax}/{nl}, '
+              f'per-stage {stage_argmax}/{nl}, end to end ' + ('not run' if e2e_argmax is None else f'{e2e_argmax}/{n_gen}')]
     lines += notes + [f'{time.time() - t0:.0f} s']
-    report(lines, out_dir, 'check.txt')
-    return not bad and stage_argmax == n_gen and e2e_argmax in (None, n_gen)
+    report(lines, out_dir, 'check.txt' if case == 'v1-test1-view' else f'check-{case}.txt')
+    return not bad and stage_argmax == nl and e2e_argmax in (None, n_gen)
 
 
 def route_matrix(topi, bias, valid, nblk):
@@ -1134,13 +1167,15 @@ def sensitivity_qwen(case, hf, V, tol, out_dir):
 
 
 def sensitivity_tiles(case, hf, V, L, tol, out_dir):
-    """the conventions of the tile path, one broken at a time -> per-stage error of the stages it touches.
+    """the conventions of the tile path, one broken at a time -> per-stage error of the stages it touches; for a single
+    view of another size than 1024 the same conventions of its resized tables and windows, and its line ends.
     The other interpolation modes are torch's own, in float64."""
     import torch
     import torch.nn.functional as F
     with open(os.path.join(hf.d, 'manifest.json')) as f:
         cols, rows = (int(v) for v in np.asarray(json.load(f)['case']['images_spatial_crop']).reshape(-1)[:2])
-    S = tile_stages(hf, V, L, cols, rows)
+    pre = 'tile_' if hf.has(hf.pixels('tile_')) else ''
+    S = tile_stages(hf, V, L, cols, rows) if pre else build_stages(hf, V, L)
     o = {k: getattr(R, k) for k in ('sam_pos_table', 'clip_pos_table', 'sam_rel_pos_table', 'sam_attn_core', 'weave_tiles',
                                     'local_sequence', 'image_sequence')}
     T = lambda a: torch.from_numpy(np.ascontiguousarray(a))
@@ -1181,7 +1216,7 @@ def sensitivity_tiles(case, hf, V, L, tol, out_dir):
         x = win.reshape(hp // ws, wp // ws, ws, ws, -1).transpose(0, 2, 1, 3, 4).reshape(hp, wp, -1)
         return x[hp - hw[0]:, wp - hw[1]:]
 
-    grid = hf.shape('tile_sam_patch_embed')[1]
+    grid = hf.shape(pre + 'sam_patch_embed')[1]
     n_win = -(-grid // R.SAM_WINDOW)
     pad = n_win * R.SAM_WINDOW - grid
 
@@ -1216,10 +1251,16 @@ def sensitivity_tiles(case, hf, V, L, tol, out_dir):
         g = o['image_sequence'](global_feat, V_)
         return np.concatenate([o['local_sequence'](tile_feat, cols_, rows_, V_), g[-1:], g[:-1]])
 
+    def newline_first(feat, V_):
+        """a line end before each row of the view instead of after it"""
+        s = o['image_sequence'](feat, V_)
+        g, c = math.isqrt(feat.shape[-2]), s.shape[-1]
+        return np.concatenate([np.roll(s[:-1].reshape(g, g + 1, c), 1, axis=1).reshape(-1, c), s[-1:]])
+
     bicubic = dict(mode='bicubic', align_corners=False)
-    t_sam, t_clip, t_rel = hf.sam_pos, hf.clip_pos, hf.rel_pos.format(i=2, a='h')
-    b0_in, b0, b2 = 'tile_sam_block_00_in', 'tile_sam_block_00_out', 'tile_sam_block_02_out'
-    b2_rel, emb = 'tile_sam_block_02_rel_h', 'tile_clip_embeddings'
+    t_sam, t_clip, t_rel = pre + 'sam_pos_embed', pre + 'clip_pos_embed', pre + 'sam_block_02_rel_pos_h'
+    b0_in, b0, b2 = pre + 'sam_block_00_in', pre + 'sam_block_00_out', pre + 'sam_block_02_out'
+    b2_rel, emb = pre + 'sam_block_02_rel_h', pre + 'clip_embeddings'
     cases = [
         ('SAM pos table: bilinear (antialias on)', dict(sam_pos_table=sam_pos(lambda x, g: resize2d(x, g, mode='bilinear', antialias=True))), [t_sam, b0_in]),
         ('SAM pos table: bicubic without antialias', dict(sam_pos_table=sam_pos(lambda x, g: resize2d(x, g, **bicubic))), [t_sam, b0_in]),
@@ -1235,25 +1276,34 @@ def sensitivity_tiles(case, hf, V, L, tol, out_dir):
         ('CLIP pos table: align_corners on', dict(clip_pos_table=clip_pos(lambda x, g: resize2d(x, g, mode='bicubic', antialias=True, align_corners=True))), [t_clip, emb]),
         ('CLIP pos table: not resized, the top left corner', dict(clip_pos_table=clip_pos(lambda x, g: x[:g, :g])), [t_clip, emb]),
         ('CLIP pos table: patch grid taken column-major', dict(clip_pos_table=clip_pos(lambda x, g: R.resize_bicubic_aa(x, g).transpose(1, 0, 2))), [t_clip, emb]),
-        ('window padding at the top and left', dict(window_partition=partition_top_left, window_unpartition=unpartition_top_left), ['tile_sam_block_00_attn_in', b0]),
-        ('window padding masked out as keys', dict(sam_attn_core=attn_core_padding_masked), ['tile_sam_block_00_sdpa_out', b0]),
+        ('window padding at the top and left', dict(window_partition=partition_top_left, window_unpartition=unpartition_top_left), [pre + 'sam_block_00_attn_in', b0]),
+        ('window padding masked out as keys', dict(sam_attn_core=attn_core_padding_masked), [pre + 'sam_block_00_sdpa_out', b0]),
+    ]
+    cases += [
         ('tiles woven column-major', dict(weave_tiles=weave_column_major), [hf.local, 'image_embeds']),
         ('tokens of a tile column-major', dict(weave_tiles=weave_tokens_column_major), [hf.local, 'image_embeds']),
         ('global rows before the local rows', dict(page_sequence=global_first), ['image_embeds']),
         ('view separator between local and global', dict(page_sequence=separator_between), ['image_embeds']),
-    ]
-    lines = [f'{case}, {cols} x {rows} tiles: per-stage rel L2 with one convention of the tile path broken '
+    ] if pre else [('line end before each row', dict(image_sequence=newline_first), ['image_embeds'])]
+    what = f'{cols} x {rows} tiles' if pre else f'one view of {grid} x {grid} patches'
+    lines = [f'{case}, {what}: per-stage rel L2 with one convention of the tile path broken '
              f'(reference as shipped: see check-{case}.txt)', '']
     missed = []
     for label, patch, names in cases:
         names = [n for n in names if n in S]
-        blind = label == 'tiles woven column-major' and min(cols, rows) == 1
-        with patched(**patch):
-            errs = [err(S[n](), hf.raw(n))[0] for n in names]
+        blind = (label == 'tiles woven column-major' and min(cols, rows) == 1 or
+                 label == 'rel-pos table: linear with antialias' and grid > 64)   # the stored tables: 127 rows, a 64 x 64 grid
+        try:
+            with patched(**patch):
+                errs = [err(S[n](), hf.raw(n))[0] for n in names]
+        except (AssertionError, ValueError, IndexError) as e:   # a table of the wrong size does not even fit
+            errs = [float('inf')] * len(names)
+            label += f' ({type(e).__name__})'
         if max(errs) <= tol and not blind:
             missed.append(label)
         lines.append(f'{label:48s} ' + '  '.join(f'{n} {e:.2e}' for n, e in zip(names, errs))
-                     + ('   (a grid with one row or one column cannot tell)' if blind else ''))
+                     + ('' if not blind else '   (a grid with one row or one column cannot tell)' if label.startswith('tiles')
+                        else '   (antialias changes nothing on a table that grows)'))
         print(lines[-1], flush=True)
     lines += ['', f'tolerance {tol:.1e}; broken conventions that stay within it on every listed stage: {", ".join(missed) or "none"}']
     report(lines, out_dir, f'sensitivity-{case}.txt')
@@ -1362,6 +1412,8 @@ def main():
         if args.sensitivity:
             return 0 if sensitivity_qwen(args.case, hf, V, args.tol, out_dir) else 1
         return 0 if check_tiles(args.case, hf, V, L, args.tol, not args.no_e2e, out_dir) else 1
+    if args.sensitivity and hf.has('sam_pos_embed'):   # a single view of another size than 1024
+        return 0 if sensitivity_tiles(args.case, hf, V, L, args.tol, out_dir) else 1
     if hf.has(hf.pixels('tile_')):
         if args.sensitivity:
             return 0 if sensitivity_tiles(args.case, hf, V, L, args.tol, out_dir) else 1
