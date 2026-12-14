@@ -1146,6 +1146,8 @@ struct dec_ops {
     gbuf     dash_s, dash_kp;   // routed attention: scores and key positions of a pass
 };
 
+bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16; }
+
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     require(dims.n_embd / dims.n_head == 128 && dims.n_expert == 64 && dims.n_used <= 7, "the decoder kernels need heads of 128, 64 experts, at most 7 picks");
     dec_ops * o = new dec_ops;

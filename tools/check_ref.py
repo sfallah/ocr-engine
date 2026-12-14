@@ -767,7 +767,7 @@ def check_tiles(case, hf, V, L, tol, e2e, out_dir):
         notes += resize_vs_torch(V, grid, None if v2 else hf.shape('tile_clip_embeddings')[1])
     if V.kv('clip.vision.preproc_max_tiles') is not None:
         h_px, w_px = hf.shape('image_decoded_u8')[:2]
-        own = R.page_grid(w_px, h_px, V)
+        own = R.page_grid(w_px, h_px, V) if man['case'].get('crop_mode', True) else (1, 1)
         notes.append(f'tile grid: {"%d..%d tiles" % R.tile_limits(V)} (clip.vision.preproc_min_tiles, preproc_max_tiles of the file), '
                      f'image {w_px} x {h_px} px -> {own[0]} x {own[1]}; HF {cols} x {rows}')
         if own != (cols, rows):
@@ -1397,7 +1397,10 @@ def main():
     files = ()
     if os.path.exists(os.path.join(hf.d, 'manifest.json')):
         with open(os.path.join(hf.d, 'manifest.json')) as f:
-            files = FILES.get(json.load(f)['case'].get('model'), ())
+            man = json.load(f)
+        files = FILES.get(man['case'].get('model'), (R.MMPROJ, R.LM))
+        if 'lm_gguf' in man:   # HF ran with the weights of this file
+            files = (files[0], os.path.join(os.path.dirname(files[1]), man['lm_gguf']['file']))
     V, L = R.load(args.model_dir, *files)
     out_dir = os.path.join(args.goldens, 'ref')
     if R.is_dash(L):

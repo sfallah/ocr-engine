@@ -52,6 +52,8 @@ struct dec_ops {
     gbuf     dash_s, dash_kp;    // routed attention: scores and key positions of Q_BLOCK queries
 };
 
+bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16; }
+
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     dec_ops * o = new dec_ops;
     o->g = g;

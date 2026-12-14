@@ -13,7 +13,7 @@ enum gguf_type : uint32_t {
     GGUF_U8, GGUF_I8, GGUF_U16, GGUF_I16, GGUF_U32, GGUF_I32, GGUF_F32, GGUF_BOOL, GGUF_STR, GGUF_ARR, GGUF_U64, GGUF_I64, GGUF_F64,
 };
 
-enum tensor_type : uint32_t { TENSOR_F32 = 0, TENSOR_F16 = 1, TENSOR_Q8_0 = 8, TENSOR_BF16 = 30 };
+enum tensor_type : uint32_t { TENSOR_F32 = 0, TENSOR_F16 = 1, TENSOR_Q5_0 = 6, TENSOR_Q5_1 = 7, TENSOR_Q8_0 = 8, TENSOR_Q4_K = 12, TENSOR_Q5_K = 13, TENSOR_Q6_K = 14, TENSOR_BF16 = 30 };
 
 struct gguf_tensor {
     const uint8_t * data = nullptr;
@@ -55,11 +55,12 @@ public:
     const uint8_t * base() const { return base_; }
     size_t          size() const { return size_; }
     size_t          data_offset() const { return data_; }   // where the tensor data starts in the file
+    size_t          kv_end() const { return kv_end_; }      // the keys are the bytes from 24 to here
     const std::unordered_map<std::string, gguf_tensor> & tensors() const { return tensors_; }
 
 private:
     const uint8_t * base_ = nullptr;
-    size_t          size_ = 0, data_ = 0;
+    size_t          size_ = 0, data_ = 0, kv_end_ = 0;
     std::unordered_map<std::string, gguf_tensor> tensors_;
     std::unordered_map<std::string, gguf_kv>     kvs_;
 };

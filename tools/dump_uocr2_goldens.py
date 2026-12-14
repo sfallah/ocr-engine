@@ -237,6 +237,11 @@ def dump(args):
     torch.use_deterministic_algorithms(True, warn_only=True)
 
     tok, model = load(args.model_dir, torch.float32)
+    lm_gguf = None
+    if args.lm_gguf:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from gguf_weights import replace_decoder
+        lm_gguf = replace_decoder(model, args.lm_gguf)
     mm, dv2, base = modules(model)
     assert all(p.dtype == torch.float32 for p in model.parameters())
     layers = model.model.layers
@@ -704,6 +709,9 @@ def dump(args):
         "text": {"fp32_equals_release": res["text"] == rel_text, "ids_fp32_equal_release": gen_ids == rel_ids},
         "files": files,
     }
+    if lm_gguf:
+        manifest["lm_gguf"] = lm_gguf
+        manifest["regime"]["weights"] = "shipped bf16 loaded as float32; decoder matrices from lm_gguf, dequantized by gguf-py"
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
     total = sum(f["bytes"] for f in files.values())
     print(f"wrote {len(files)} files, {total / 2**20:.0f} MiB to {out}")
@@ -755,6 +763,7 @@ def main():
     ap.add_argument("--ngram-window", type=int, default=0, help="default: 128 for one page, 1024 for several (plan D1)")
     ap.add_argument("--detail-layers", default="0,5,11")
     ap.add_argument("--logits-rows", type=int, default=512)
+    ap.add_argument("--lm-gguf", type=Path, help="pass 2 and 3 run with the decoder weights of this quantized file")
     ap.add_argument("--out")
     ap.add_argument("--check", metavar="DIR")
     args = ap.parse_args()

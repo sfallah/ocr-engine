@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare two GGUF files: every key (type and value) and every tensor (name, type, shape, bytes).
 
-    compare_gguf.py A B [--allow v1-llamacpp]
+    compare_gguf.py A B [--allow v1-llamacpp|quantize]
 
 Exit 0 when nothing differs except the keys of the chosen allow list. Each entry says why the difference is fine.
 """
@@ -27,6 +27,14 @@ ALLOW = {
         "tokenizer.chat_template": "llama.cpp's default jinja template; the engine builds the prompt itself",
         "clip.vision.feed_forward_length": "llama.cpp writes heads x 4 = 64 (its get_vision_config); we write the "
                                            "width of fc1, 4096; the engine does not read it",
+    },
+    # ocr-quantize --preset q8 (A) against a llama-quantize Q8_0 file (B) of the same bf16 file
+    "quantize": {
+        "GGUF.kv_count": "follows from the entries below",
+        "ocr_engine.quantize.version": "ours",
+        "ocr_engine.quantize.preset": "ours",
+        "ocr_engine.quantize.rules": "ours",
+        "ocr_engine.quantize.input_sha256": "ours",
     },
 }
 

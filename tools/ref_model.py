@@ -32,7 +32,7 @@ import numpy as np
 
 if os.environ.get('ENG_GGUF_PY'):   # llama.cpp's gguf-py, else the installed gguf package
     sys.path.insert(0, os.environ['ENG_GGUF_PY'])
-from gguf import GGUFReader  # noqa: E402
+from gguf import GGUFReader, quants  # noqa: E402
 
 MODEL_DIR = os.environ.get('ENG_MODEL_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'models'))
 MMPROJ = 'deepseek-ai/mmproj-deepseek-ocr-bf16.gguf'
@@ -95,6 +95,13 @@ class Gguf:
             a = a.reshape(self.shape(name))
             if idx is not None:
                 a = a[idx]
+        elif kind in ('Q8_0', 'Q6_K', 'Q5_K', 'Q4_K', 'Q5_0', 'Q5_1'):   # the f32 weights gguf-py reads, without the padding of a row
+            a = a.reshape(self.shape(name)[:-1] + (-1,))
+            if idx is not None:
+                a = a[idx]
+            # a down projection takes what the up projection of its layer gives; every other row is stored unpadded
+            width = self.shape(name.replace('ffn_down', 'ffn_up'))[-2] if 'ffn_down' in name else self.shape(name)[-1]
+            a = quants.dequantize(a, t.tensor_type)[..., :width]
         else:
             raise ValueError(f'{name}: tensor type {kind} is not supported by the reference')
         return a.astype(np.float64)

@@ -1,4 +1,5 @@
 #include "gguf.h"
+#include "quant.h"
 
 #include <cstring>
 #include <fcntl.h>
@@ -19,9 +20,10 @@ uint64_t tensor_bytes(const gguf_tensor & t) {
     switch (t.type) {
         case TENSOR_F32: return __builtin_mul_overflow(n, 4, &b) ? UINT64_MAX : b;
         case TENSOR_F16: case TENSOR_BF16: return __builtin_mul_overflow(n, 2, &b) ? UINT64_MAX : b;
-        case TENSOR_Q8_0: return n / 32 * 34;
-        default: return 0;
+        default: break;
     }
+    const quant_format f = quant_format_of(t.type);
+    return f.n ? n / f.n * f.bytes : 0;
 }
 
 struct cursor {
@@ -98,6 +100,7 @@ bool gguf_file::open(const std::string & path, std::string & err) {
         }
         kvs_.emplace(key, kv);
     }
+    kv_end_ = c.pos;
 
     struct info { std::string name; gguf_tensor t; };
     std::vector<info> infos;
@@ -118,6 +121,8 @@ bool gguf_file::open(const std::string & path, std::string & err) {
     const size_t data = (c.pos + align - 1) / align * align;
     data_ = data;
     for (auto & in : infos) {
+        const uint32_t block = quant_format_of(in.t.type).n;
+        if (block && (in.t.dims.empty() || in.t.dims[0] % block)) { err = path + ": the rows of tensor " + in.name + " are not whole blocks"; return false; }
         const uint64_t bytes = tensor_bytes(in.t);
         if (data > size_ || in.t.offset > size_ - data || bytes > size_ - data - in.t.offset) {
             err = path + ": tensor " + in.name + " lies outside the file";

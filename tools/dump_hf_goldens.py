@@ -48,6 +48,7 @@ page i adds page<i>_sam_net3_out and page<i>_proj_out only. pixels and pixels_u8
     dump_hf_goldens.py --model unlimited-ocr --pages p1.png p2.png --out unl-doc2
     dump_hf_goldens.py --model deepseek-ocr-2 --out v2-test1-view
     dump_hf_goldens.py --model deepseek-ocr-2 --image test-1-positive.png --out v2-positive-tiles
+    dump_hf_goldens.py --model unlimited-ocr --lm-gguf unlimited-ocr-q4.gguf --out unl-test1-q4
     dump_hf_goldens.py --diff dirA dirB            # compare two dumps by sha256
     dump_hf_goldens.py --check dir                 # a dump against its manifest and against itself
 
@@ -693,6 +694,10 @@ def dump(args):
         torch.use_deterministic_algorithms(True, warn_only=True)
 
     tok, model = load(args.model_dir, torch.float32, spec.get("generation_config"))
+    lm_gguf = None
+    if args.lm_gguf:
+        from gguf_weights import replace_decoder
+        lm_gguf = replace_decoder(model, args.lm_gguf)
     rec = Recorder()
     install_hooks(model, rec, detail, args.detail_tiles, args.stage_tiles, detail_layers)
     assert all(p.dtype == torch.float32 for p in model.parameters())
@@ -1001,6 +1006,9 @@ def dump(args):
         "notes": notes, "text_vs_release": text_cmp, "image_embeds_vs_release": drift["image_embeds"],
         "files": files,
     }
+    if lm_gguf:
+        manifest["lm_gguf"] = lm_gguf
+        manifest["regime"]["weights"] = "shipped bf16 loaded as float32; decoder matrices from lm_gguf, dequantized by gguf-py"
     if attention:
         manifest["attention"] = attention
     if guarded:
@@ -1167,6 +1175,8 @@ if __name__ == "__main__":
                     help="unlimited-ocr: decoder layers whose cached keys are compared bit for bit while generating")
     ap.add_argument("--logits-rows", type=int, default=512,
                     help="generated positions with full teacher-forced logits (0: all, 0.49 MiB a row)")
+    ap.add_argument("--lm-gguf", type=Path, help="pass 2 and 3 run with the decoder weights of this quantized file, "
+                                                 "dequantized (gguf_weights.py); pass 1 stays the release")
     ap.add_argument("--diff", nargs=2, metavar=("A", "B"))
     ap.add_argument("--check", metavar="DIR")
     args = ap.parse_args()

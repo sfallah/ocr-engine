@@ -2,6 +2,7 @@
 #include "dec.h"
 #include "ops_dec.h"
 #include "pages.h"
+#include "quant.h"
 
 #include <algorithm>
 #include <cmath>
@@ -395,7 +396,15 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         }
         return gpu_tensor(file, *t);
     };
-    auto mat = [&](const std::string & name, uint64_t n_in, uint64_t n_out) { return tensor(lm, lm_buf, name, TENSOR_BF16, { n_in, n_out }); };
+    auto mat = [&](const std::string & name, uint64_t n_in, uint64_t n_out, uint64_t n_mat = 1) -> gweight {
+        if (!err.empty()) return {};
+        const gguf_tensor * t = lm.tensor(name);
+        std::string why;
+        if (!t) why = "is missing";
+        else if (is_weight_matrix(*t, n_in, n_out, n_mat, why) && !dec_ops_reads(t->type)) why = std::string("is ") + tensor_type_name(t->type) + ", which this backend cannot run yet";
+        if (!why.empty()) { err = "tensor " + name + " " + why; return {}; }
+        return gpu_tensor(lm_buf, *t);
+    };
     err.clear();
     for (int64_t il = 0; il < n_layer; il++) {
         const std::string b = "blk." + std::to_string(il) + ".";
@@ -414,13 +423,13 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         w.down = mat(b + "ffn_down" + sfx, w.n_ff, c);
         if (moe) {
             w.router = tensor(lm, lm_buf, b + "ffn_gate_inp.weight", TENSOR_F32, { c, (uint64_t) n_expert });
-            w.gate_e = tensor(lm, lm_buf, b + "ffn_gate_exps.weight", TENSOR_BF16, { c, (uint64_t) n_ff_exp, (uint64_t) n_expert });
-            w.up_e = tensor(lm, lm_buf, b + "ffn_up_exps.weight", TENSOR_BF16, { c, (uint64_t) n_ff_exp, (uint64_t) n_expert });
-            w.down_e = tensor(lm, lm_buf, b + "ffn_down_exps.weight", TENSOR_BF16, { (uint64_t) n_ff_exp, c, (uint64_t) n_expert });
+            w.gate_e = mat(b + "ffn_gate_exps.weight", c, n_ff_exp, n_expert);
+            w.up_e = mat(b + "ffn_up_exps.weight", c, n_ff_exp, n_expert);
+            w.down_e = mat(b + "ffn_down_exps.weight", n_ff_exp, c, n_expert);
         }
         if (dash) {
-            w.dq = mat(b + "dash_q.weight", c, DASH_DIM);
-            w.dk = mat(b + "dash_k.weight", c, DASH_DIM);
+            w.dq = tensor(lm, lm_buf, b + "dash_q.weight", TENSOR_BF16, { c, DASH_DIM });
+            w.dk = tensor(lm, lm_buf, b + "dash_k.weight", TENSOR_BF16, { c, DASH_DIM });
             w.dq_norm = tensor(lm, lm_buf, b + "dash_q_norm.weight", TENSOR_F32, { DASH_DIM });
             w.dk_norm = tensor(lm, lm_buf, b + "dash_k_norm.weight", TENSOR_F32, { DASH_DIM });
             w.dhead = tensor(lm, lm_buf, b + "dash_head.weight", TENSOR_F32, { DASH_DIM });

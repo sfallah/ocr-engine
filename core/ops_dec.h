@@ -17,6 +17,8 @@ struct dec_dims {
     bool     dash = false;   // routed attention only: no scores of a dense prefill
 };
 
+// whether the kernels read matrices of this tensor_type
+bool      dec_ops_reads(uint32_t type);
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims);
 void      dec_ops_close(dec_ops * o);
 void      dec_ops_reserve(dec_ops * o, uint32_t n);          // for prefills of up to n positions
