@@ -102,8 +102,9 @@ id<MTLComputeCommandEncoder> metal_encoder(gpu * g) {
     return g->enc;
 }
 
-id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn) {
-    const std::string key = std::string(file) + ":" + fn;
+id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn, std::initializer_list<uint32_t> consts) {
+    std::string key = std::string(file) + ":" + fn;
+    for (uint32_t c : consts) key += "," + std::to_string(c);
     const auto it = g->pipelines.find(key);
     if (it != g->pipelines.end()) return it->second;
     id<MTLLibrary> lib = nil;
@@ -124,7 +125,14 @@ id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const cha
         g->libs[file] = lib;
     }
     NSError * e = nil;
-    id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
+    id<MTLFunction> f = nil;
+    if (consts.size()) {
+        MTLFunctionConstantValues * v = [MTLFunctionConstantValues new];
+        [v setConstantValues:consts.begin() type:MTLDataTypeUInt withRange:NSMakeRange(0, consts.size())];
+        f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn] constantValues:v error:&e];
+    } else {
+        f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
+    }
     id<MTLComputePipelineState> p = f ? [g->dev newComputePipelineStateWithFunction:f error:&e] : nil;
     if (!p) { NSLog(@"%s: no kernel %s: %@", file, fn, e); abort(); }
     g->pipelines[key] = p;

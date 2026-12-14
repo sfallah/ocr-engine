@@ -24,13 +24,13 @@ void      dec_ops_close(dec_ops * o);
 void      dec_ops_reserve(dec_ops * o, uint32_t n);          // for prefills of up to n positions
 size_t    dec_grouped_rows(const dec_ops * o, uint32_t n);   // rows of a buffer of the selections of n tokens grouped by expert
 
-// y[t] = the row of slot t (kind, index as u32 pairs): token table (bf16), global or tile features, newline, separator
+// y[t] = the row of slot t (kind, index as u32 pairs): token table, global or tile features, newline, separator
 void op_dec_embed(dec_ops * o, gbuf slots, gweight tok, gbuf global, gbuf tiles, gweight newline, gweight separator, gbuf y, uint32_t n);
 
 // y = rmsnorm(x) * gamma over rows of n_embd
 void op_dec_rmsnorm(dec_ops * o, gbuf x, gweight gamma, gbuf y, uint32_t n);
 
-// y[n][n_out] = (r +) x W^T, W bf16 [n_out][n_in]; r none (id 0) or a tensor like y
+// y[n][n_out] = (r +) x W^T, W [n_out][n_in]; r none (id 0) or a tensor like y
 void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, uint32_t n_in, uint32_t n_out);
 
 // One token at position pos: xn = rmsnorm(x) * gamma, then q, k, v = xn W^T and q, k rotated (op_dec_rope); xn is

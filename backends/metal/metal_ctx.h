@@ -6,6 +6,7 @@
 
 #include "backend.h"
 
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,7 +21,7 @@ struct gpu {
     std::vector<id<MTLBuffer>>   bufs;  // index = gbuf.id, slot 0 unused
     std::vector<uint32_t>        free_ids;
     std::unordered_map<std::string, id<MTLLibrary>>              libs;       // by kernel file
-    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;  // by "file:function"
+    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;  // by "file:function", then the constants
     std::string kernel_dir;
     double      last_ms = 0;
 };
@@ -28,8 +29,9 @@ struct gpu {
 // the encoder ops add their dispatches to; opens a command buffer if none is open
 id<MTLComputeCommandEncoder> metal_encoder(gpu * g);
 
-// kernel `fn` of kernels/<file>, compiled on first use; aborts with the compiler's message on an error
-id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn);
+// kernel `fn` of kernels/<file>, compiled on first use, with the uint function constants 0, 1, ... = consts; aborts
+// with the compiler's message on an error
+id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn, std::initializer_list<uint32_t> consts = {});
 
 inline void metal_bind(id<MTLComputeCommandEncoder> e, gpu * g, gbuf b, int index) {
     [e setBuffer:g->bufs[b.id] offset:b.offset atIndex:index];

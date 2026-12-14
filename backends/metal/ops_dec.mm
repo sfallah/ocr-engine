@@ -2,6 +2,7 @@
 #include "dec.h"
 #include "metal_ctx.h"
 #include "ops_dec.h"
+#include "quant.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,9 +13,12 @@ namespace {
 
 const uint32_t N_PART  = 128;   // runs of the vocabulary in the greedy choice
 const uint32_t Q_BLOCK = 512;   // queries per attention dispatch, bounds the score scratch
+const uint32_t N_UNPACK = 4;    // experts a prefill unpacks at a time
 
 struct EmbedArgs { uint32_t c4; };
-struct MmArgs { uint32_t n_in, n_out, routed, res; };
+struct MmArgs { uint32_t n_in, n_out, routed, res, chunk, e0; };
+struct UnpackArgs { uint32_t n_in, n_out, row0, routed, e0; };
+struct ChunkArgs { uint32_t per, n_expert, up_blocks, down_blocks; };
 struct SvArgs { uint32_t n_in, n_out, res; };
 struct RopeArgs { uint32_t n_embd, head_dim, pos0; };
 struct AttnArgs { uint32_t n_embd, n_head, pos0, q0, ld, n_ref, lim, ring; float scale; };
@@ -37,7 +41,7 @@ id<MTLComputeCommandEncoder> bind(gpu * g, const A & a, std::initializer_list<gb
     return e;
 }
 
-id<MTLComputePipelineState> kernel(gpu * g, const char * fn) { return metal_pipeline(g, "dec.metal", fn); }
+id<MTLComputePipelineState> kernel(gpu * g, const char * fn, std::initializer_list<uint32_t> types = {}) { return metal_pipeline(g, "dec.metal", fn, types); }
 
 } // namespace
 
@@ -48,11 +52,14 @@ struct dec_ops {
     size_t   scores_cap = 0;
     uint32_t cap = 0;            // tokens the grouping buffers are sized for
     gbuf     row, src, tile;     // of the selections grouped by expert
+    gbuf     wf;                 // f32 weights a prefill unpacked last
+    gbuf     grid, at;           // of the grouped tiles, N_UNPACK experts at a time
+    bool     chunked = false;    // grid and at are those of the latest selections
     gbuf     kf, vf;             // f16 cache: the key and value of a decode step in f32
     gbuf     dash_s, dash_kp;    // routed attention: scores and key positions of Q_BLOCK queries
 };
 
-bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16; }
+bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16 || quant_format_of(type).n; }
 
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     dec_ops * o = new dec_ops;
@@ -72,7 +79,7 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
 
 void dec_ops_close(dec_ops * o) {
     if (!o) return;
-    for (gbuf b : { o->scores, o->den, o->cnt, o->ind, o->part_v, o->part_i, o->row, o->src, o->tile, o->kf, o->vf, o->dash_s, o->dash_kp }) gpu_free(o->g, b);
+    for (gbuf b : { o->scores, o->den, o->cnt, o->ind, o->part_v, o->part_i, o->row, o->src, o->tile, o->kf, o->vf, o->dash_s, o->dash_kp, o->wf, o->grid, o->at }) gpu_free(o->g, b);
     delete o;
 }
 
@@ -100,7 +107,15 @@ void op_dec_embed(dec_ops * o, gbuf slots, gweight tok, gbuf global, gbuf tiles,
     const EmbedArgs a = { o->dm.n_embd / 4 };
     const gbuf none = newline.b;
     metal_grid(bind(g, a, { slots, tok.b, global.id ? global : none, tiles.id ? tiles : none, newline.b, separator.b, y }),
-               kernel(g, "embed"), o->dm.n_embd / 4, n);
+               kernel(g, "embed", { tok.type }), o->dm.n_embd / 4, n);
+}
+
+// room for N_UNPACK experts in f32
+static size_t unpack_floats(const dec_ops * o) { return (size_t) N_UNPACK * o->dm.n_ff_exp * o->dm.n_embd; }
+
+static void unpack(dec_ops * o, gweight w, const UnpackArgs & a, uint32_t rows, uint32_t n_mat) {
+    if (!o->wf.id) o->wf = gpu_alloc(o->g, unpack_floats(o) * 4);
+    metal_grid(bind(o->g, a, { w.b, o->wf, o->cnt }), kernel(o->g, "unpack", { w.type }), a.n_in / 32, rows, n_mat);
 }
 
 // one row streams, more go through the matrix kernel
@@ -109,10 +124,19 @@ void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, u
     const gbuf res = r.id ? r : x;
     if (n == 1) {
         const SvArgs a = { n_in, n_out, r.id != 0 };
-        metal_groups(bind(g, a, { x, w.b, w.b, w.b, y, y, y, res }), kernel(g, "sv"), n_out / 4);
+        metal_groups(bind(g, a, { x, w.b, w.b, w.b, y, y, y, res }), kernel(g, "sv", { w.type }), n_out / 4);
+    } else if (w.type != TENSOR_BF16) {
+        const uint32_t fit = (uint32_t) (unpack_floats(o) / n_in / 32 * 32);
+        const MmArgs a = { n_in, n_out, 0, r.id != 0, 0, 0 };
+        for (uint32_t o0 = 0; o0 < n_out; o0 += fit) {
+            const uint32_t rows = std::min(fit, n_out - o0);
+            unpack(o, w, { n_in, n_out, o0, 0, 0 }, rows, 1);
+            metal_groups(bind(g, a, { x, o->wf, { y.id, y.offset + o0 * 4ull }, { res.id, r.id ? res.offset + o0 * 4ull : res.offset }, x, x }), kernel(g, "mm_f32"),
+                         dec_rows(n) / 16, rows / 32);
+        }
     } else {
-        const MmArgs a = { n_in, n_out, 0, r.id != 0 };
-        metal_groups(bind(g, a, { x, w.b, y, res, x }), kernel(g, "mm"), dec_rows(n) / 16, n_out / 32);
+        const MmArgs a = { n_in, n_out, 0, r.id != 0, 0, 0 };
+        metal_groups(bind(g, a, { x, w.b, y, res, x, x }), kernel(g, "mm"), dec_rows(n) / 16, n_out / 32);
     }
 }
 
@@ -129,7 +153,14 @@ void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, gweight wq
     const bool f16 = o->dm.kv_f16;
     op_dec_rmsnorm(o, x, gamma, xn, 1);
     const SvArgs a = { c, c, 0 };
-    metal_groups(bind(o->g, a, { xn, wq.b, wk.b, wv.b, q, f16 ? o->kf : k, f16 ? o->vf : v, xn }), kernel(o->g, "sv"), c / 4, 3);
+    const gbuf ky = f16 ? o->kf : k, vy = f16 ? o->vf : v;
+    if (wq.type == wk.type && wq.type == wv.type) {
+        metal_groups(bind(o->g, a, { xn, wq.b, wk.b, wv.b, q, ky, vy, xn }), kernel(o->g, "sv", { wq.type }), c / 4, 3);
+    } else {
+        op_dec_linear(o, xn, wq, q, {}, 1, c, c);
+        op_dec_linear(o, xn, wk, ky, {}, 1, c, c);
+        op_dec_linear(o, xn, wv, vy, {}, 1, c, c);
+    }
     op_dec_rope(o, tab, q, f16 ? o->kf : k, 1, pos);
     if (f16) op_dec_store_kv(o, o->kf, o->vf, k, v, 1);
 }
@@ -179,12 +210,12 @@ void op_dec_swiglu(dec_ops * o, gbuf gt, gbuf u, gbuf y, size_t rows, uint32_t c
 void op_dec_ffn_in_step(dec_ops * o, gbuf x, gweight wu_e, gweight wg_e, gweight wu, gweight wg, gbuf sel, gbuf a,
                         uint32_t n_in, uint32_t rows, uint32_t n_routed, uint32_t n_slots) {
     const FfnInArgs args = { n_in, rows, n_routed };
-    metal_groups(bind(o->g, args, { x, wu_e.b, wg_e.b, wu.b, wg.b, sel, a }), kernel(o->g, "ffn_in"), rows / 4, n_slots);
+    metal_groups(bind(o->g, args, { x, wu_e.b, wg_e.b, wu.b, wg.b, sel, a }), kernel(o->g, "ffn_in", { wu_e.type, wg_e.type, wu.type, wg.type }), rows / 4, n_slots);
 }
 
 void op_dec_moe_out_step(dec_ops * o, gbuf a, gweight wd_e, gweight wd, gbuf sel, gbuf wsel, gbuf r, gbuf y, uint32_t n_ff, uint32_t n_ffs) {
     const MoeOutArgs args = { n_ff, n_ffs, o->dm.n_embd, o->dm.n_used, r.id != 0 };
-    metal_groups(bind(o->g, args, { a, wd_e.b, wd.b, sel, wsel, r.id ? r : a, y }), kernel(o->g, "moe_out"), o->dm.n_embd);
+    metal_groups(bind(o->g, args, { a, wd_e.b, wd.b, sel, wsel, r.id ? r : a, y }), kernel(o->g, "moe_out", { wd_e.type, wd.type }), o->dm.n_embd);
 }
 
 void op_dec_router(dec_ops * o, gbuf xn, gweight router, gbuf logits, gbuf sel, gbuf wsel, uint32_t n) {
@@ -205,29 +236,52 @@ void op_dec_group(dec_ops * o, gbuf xn, gbuf sel, gbuf xg, uint32_t n) {
     const GroupArgs ga = { n, o->dm.n_used, o->dm.n_expert, f / 32, c / 32 };
     metal_groups(bind(g, ga, { sel, o->cnt }), kernel(g, "expert_count"), o->dm.n_expert);
     metal_groups(bind(g, ga, { sel, o->cnt, o->row, o->src, o->tile, o->ind }), kernel(g, "expert_rows"), o->dm.n_expert);
+    o->chunked = false;
     const RowsArgs ra = { c / 4, 1, 0, 0, 0 };
     metal_grid(bind(g, ra, { xn, o->src, o->ind, xg }), kernel(g, "gather_rows"), c / 4, dec_grouped_rows(o, n));
 }
 
-static void routed_mm(dec_ops * o, const MmArgs & a, gbuf x, gweight w, gbuf y, size_t grid) {
+static void indirect(gpu * g, id<MTLComputeCommandEncoder> e, const char * fn, gbuf grids, size_t i) {
+    [e setComputePipelineState:kernel(g, fn)];
+    [e dispatchThreadgroupsWithIndirectBuffer:g->bufs[grids.id] indirectBufferOffset:grids.offset + i * 12 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+// y = the grouped rows of x by the matrices of their experts; down: the way back from n_ff_exp
+static void routed_mm(dec_ops * o, gbuf x, gweight w, gbuf y, bool down) {
     gpu * g = o->g;
-    id<MTLComputeCommandEncoder> e = bind(g, a, { x, w.b, y, x, o->tile });
-    [e setComputePipelineState:kernel(g, "mm")];
-    [e dispatchThreadgroupsWithIndirectBuffer:g->bufs[o->ind.id] indirectBufferOffset:o->ind.offset + grid * 12 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    const uint32_t c = o->dm.n_embd, f = o->dm.n_ff_exp, n_in = down ? f : c, n_out = down ? c : f, n_expert = o->dm.n_expert;
+    MmArgs a = { n_in, n_out, 1, 0, 0, 0 };
+    if (w.type == TENSOR_BF16) {
+        indirect(g, bind(g, a, { x, w.b, y, x, o->tile, o->tile }), "mm", o->ind, down);
+        return;
+    }
+    const uint32_t n_chunk = (n_expert + N_UNPACK - 1) / N_UNPACK;
+    if (!o->grid.id) {
+        o->grid = gpu_alloc(g, n_chunk * 24);
+        o->at = gpu_alloc(g, n_chunk * 4);
+    }
+    if (!o->chunked) {
+        const ChunkArgs ca = { N_UNPACK, n_expert, f / 32, c / 32 };
+        metal_grid(bind(g, ca, { o->cnt, o->grid, o->at }), kernel(g, "expert_chunks"), n_chunk, 1);
+        o->chunked = true;
+    }
+    for (a.chunk = 0; a.chunk < n_chunk; a.chunk++) {
+        a.e0 = a.chunk * N_UNPACK;
+        unpack(o, w, { n_in, n_out, 0, 1, a.e0 }, n_out, std::min(N_UNPACK, n_expert - a.e0));
+        indirect(g, bind(g, a, { x, o->wf, y, x, o->tile, o->at }), "mm_f32", o->grid, a.chunk * 2 + down);
+    }
 }
 
 void op_dec_routed_in(dec_ops * o, gbuf xg, gweight up_e, gweight gate_e, gbuf u, gbuf a, uint32_t n) {
-    const uint32_t c = o->dm.n_embd, f = o->dm.n_ff_exp;
-    const MmArgs in = { c, f, 1, 0 };
-    routed_mm(o, in, xg, up_e, u, 0);
-    routed_mm(o, in, xg, gate_e, a, 0);
+    const uint32_t f = o->dm.n_ff_exp;
+    routed_mm(o, xg, up_e, u, false);
+    routed_mm(o, xg, gate_e, a, false);
     const RowsArgs ra = { f / 4, 1, 0, 0, 0 };
     metal_grid(bind(o->g, ra, { a, u, o->ind, a }), kernel(o->g, "swiglu_rows"), f / 4, dec_grouped_rows(o, n));
 }
 
 void op_dec_routed_out(dec_ops * o, gbuf a, gweight down_e, gbuf down, uint32_t) {
-    const MmArgs out = { o->dm.n_ff_exp, o->dm.n_embd, 1, 0 };
-    routed_mm(o, out, a, down_e, down, 1);
+    routed_mm(o, a, down_e, down, true);
 }
 
 void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint32_t n) {

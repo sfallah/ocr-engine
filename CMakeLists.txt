@@ -163,3 +163,6 @@ foreach(src ${TEST_SRC})
 endforeach()
 # these read the files tools/make_quant_files.sh makes; ctest -LE quant leaves them out
 set_tests_properties(test_quant_files PROPERTIES LABELS quant)
+if(TARGET gpu_quant)
+    set_tests_properties(gpu_quant PROPERTIES LABELS quant)
+endif()

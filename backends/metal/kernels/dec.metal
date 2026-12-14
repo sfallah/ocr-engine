@@ -7,15 +7,106 @@ using namespace metal;
 
 // Kernels of the language-model decoder, in the reference regime of common.metal.
 //
-// A dot product over n inputs of a bf16 weight row (n % 64 == 0) is 8 chains over consecutive eighths of the
-// inputs, each a fused multiply-add chain from zero, added in order. The matrix kernel (many tokens) and the
-// streaming kernels (one token) compute exactly this, so a position has the same bits from either.
+// A dot product over n inputs of a weight row (n % 64 == 0) is 8 chains over consecutive eighths of the inputs, each a
+// fused multiply-add chain from zero, added in order. The matrix kernel (many tokens) and the streaming kernels (one
+// token) compute exactly this, so a position has the same bits from either. A block-quantized weight is the f32 value
+// scale * q + offset (quant.h), rounded once; the matrix kernel gets them unpacked.
 
-static inline float bf(ushort v) { return as_type<float>(((uint) v) << 16); }
+// the tensor_type of each matrix a kernel reads, in the order of its buffers; a pipeline is built for a set of types
+constant uint T0 [[function_constant(0)]];
+constant uint T1 [[function_constant(1)]];
+constant uint T2 [[function_constant(2)]];
+constant uint T3 [[function_constant(3)]];
 
-static inline float chain(device const float * x, device const ushort * w, uint n) {
+enum : uint { Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, BF16 = 30 };
+
+// bytes from one row of n weights to the next; a K row is padded to whole blocks
+static inline ulong row_bytes(uint T, uint n) {
+    switch (T) {
+        case Q5_0: return n / 32 * 22;
+        case Q5_1: return n / 32 * 24;
+        case Q8_0: return n / 32 * 34;
+        case Q4_K: return (n + 255) / 256 * 144;
+        case Q5_K: return (n + 255) / 256 * 176;
+        case Q6_K: return (n + 255) / 256 * 210;
+        default:   return n * 2;
+    }
+}
+
+// weights of a group that share a scale and an offset
+static inline uint group_of(uint T) { return T == Q6_K ? 16 : 32; }
+
+struct group {
+    float scale, offset;
+    device const uchar * lo, * hi;   // the low bits of its weights (bf16: the weights), and the high ones
+    uint lo_shift, hi_shift;
+};
+
+static inline float f16_at(device const uchar * p) { return *(device const half *) p; }
+static inline uint  u32_at(device const uchar * p) { return as_type<uint>(ushort2(*(device const packed_ushort2 *) p)); }   // p is even
+
+// the group that holds weight i of a row
+static inline group group_at(uint T, device const uchar * row, uint i) {
+    const uint j = i % 256;
+    switch (T) {
+        case Q5_0: case Q5_1: {
+            device const uchar * b = row + i / 32 * (T == Q5_0 ? 22 : 24);
+            device const uchar * h = b + (T == Q5_0 ? 2 : 4);
+            return { f16_at(b), T == Q5_0 ? 0 : f16_at(b + 2), h + 4, h, 0, 0 };
+        }
+        case Q8_0: {
+            device const uchar * b = row + i / 32 * 34;
+            return { f16_at(b), 0, b + 2, b, 0, 0 };
+        }
+        case Q6_K: {
+            device const uchar * b = row + i / 256 * 210;
+            return { f16_at(b + 208) * ((device const char *) b)[192 + j / 16], 0, b + j / 128 * 64 + (j & 48), b + 128 + j / 128 * 32 + (j & 16), (j & 64) / 16, j % 128 / 32 * 2 };
+        }
+        case Q4_K: case Q5_K: {
+            device const uchar * b = row + i / 256 * (T == Q4_K ? 144 : 176);
+            const uint n = j / 32, k = 8 * (n & 3);
+            const uint3 u = *(device const packed_uint3 *) (b + 4);   // 6-bit scales and minima
+            const uint t = u.z >> k;
+            const uint sc = n < 4 ? u.x >> k & 63 : (t & 15) | (u.x >> k & 0xC0) >> 2, m = n < 4 ? u.y >> k & 63 : (t >> 4 & 15) | (u.y >> k & 0xC0) >> 2;
+            return { f16_at(b) * sc, -(f16_at(b + 2) * m), b + (T == Q4_K ? 16 : 48) + j / 64 * 32, b + 16, (j & 32) / 8, n };
+        }
+        default: return { 1, 0, row + i / 32 * 64, row, 0, 0 };
+    }
+}
+
+// its weights l .. l + 3, l % 4 == 0
+static inline float4 weights(uint T, group g, uint l) {
+    switch (T) {
+        case Q8_0: return float4(as_type<char4>(u32_at(g.lo + l))) * g.scale;
+        case Q4_K: return fma(float4(as_type<uchar4>(*(device const uint *) (g.lo + l) >> g.lo_shift & 0x0f0f0f0f)), float4(g.scale), float4(g.offset));
+        case Q5_K: {
+            const uint v = (*(device const uint *) (g.lo + l) >> g.lo_shift & 0x0f0f0f0f) | (*(device const uint *) (g.hi + l) >> g.hi_shift & 0x01010101) << 4;
+            return fma(float4(as_type<uchar4>(v)), float4(g.scale), float4(g.offset));
+        }
+        case Q6_K: {
+            const uint v = (u32_at(g.lo + l) >> g.lo_shift & 0x0f0f0f0f) | (u32_at(g.hi + l) >> g.hi_shift & 0x03030303) << 4;
+            return (float4(as_type<uchar4>(v)) - 32.0f) * g.scale;
+        }
+        case Q5_0: case Q5_1: {
+            const uint4 h = uint4(u32_at(g.hi)) >> (uint4(0, 1, 2, 3) + l) & 1;
+            const float4 q = float4(uint4(as_type<uchar4>(u32_at(g.lo + l % 16) >> (l & 16) / 4 & 0x0f0f0f0f)) | h << 4);
+            return T == Q5_0 ? (q - 16.0f) * g.scale : fma(q, float4(g.scale), float4(g.offset));
+        }
+        default: return as_type<float4>(uint4(((device const ushort4 *) g.lo)[l / 4]) << 16);
+    }
+}
+
+static inline float chain4(float4 x, float4 w, float p) { return fma(x.w, w.w, fma(x.z, w.z, fma(x.y, w.y, fma(x.x, w.x, p)))); }
+
+// the chain over the n weights of a row from weight at on, which is x[0]'s; at % 8 == n % 8 == 0
+static inline float chain(uint T, device const float * x, device const uchar * row, uint at, uint n) {
     float p = 0;
-    for (uint b = 0; b < n; b += 8) for (uint j = 0; j < 8; ++j) p = fma(x[b + j], bf(w[b + j]), p);
+    group g = {};
+    for (uint b = 0; b < n; b += 8) {
+        const uint i = at + b;
+        if (b == 0 || i % group_of(T) == 0) g = group_at(T, row, i);
+        for (uint j = 0; j < 8; j += 4) p = chain4(*(device const packed_float4 *) (x + b + j), weights(T, g, i % group_of(T) + j), p);
+    }
     return p;
 }
 
@@ -32,15 +123,19 @@ static inline float swiglu(float g, float u) { return g / (1.0f + exp(-g)) * u; 
 
 struct EmbedArgs { uint c4; };
 
-// SLOT[t] = (slot_kind, index): a row of the bf16 token table, of the global or tile features, or a fixed vector
-kernel void embed(constant EmbedArgs & a [[buffer(0)]], device const uint2 * SLOT [[buffer(1)]], device const ushort4 * TOK [[buffer(2)]],
+// SLOT[t] = (slot_kind, index): a row of the token table, of the global or tile features, or a fixed vector
+kernel void embed(constant EmbedArgs & a [[buffer(0)]], device const uint2 * SLOT [[buffer(1)]], device const uchar * TOK [[buffer(2)]],
                   device const float4 * GLOBAL [[buffer(3)]], device const float4 * TILES [[buffer(4)]], device const float4 * NEWLINE [[buffer(5)]],
                   device const float4 * SEP [[buffer(6)]], device float4 * Y [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
     const uint2 s = SLOT[gid.y];
     const ulong at = (ulong) s.y * a.c4 + gid.x;
     float4 v;
     switch (s.x) {
-        case 0: v = as_type<float4>(uint4(TOK[at]) << 16); break;
+        case 0: {
+            device const uchar * row = TOK + s.y * row_bytes(T0, a.c4 * 4);
+            v = weights(T0, group_at(T0, row, gid.x * 4), gid.x * 4 % group_of(T0));
+            break;
+        }
         case 1: v = GLOBAL[at]; break;
         case 2: v = TILES[at]; break;
         case 3: v = NEWLINE[gid.x]; break;
@@ -51,26 +146,29 @@ kernel void embed(constant EmbedArgs & a [[buffer(0)]], device const uint2 * SLO
 
 // ---- linear layers
 
-struct MmArgs { uint n_in; uint n_out; uint routed; uint res; };
+struct MmArgs { uint n_in; uint n_out; uint routed; uint res; uint chunk; uint e0; };
 
 // Y[t][o] = (R[t][o] +) X[t] . W[o], 16 tokens x 32 outputs per simdgroup. A row of a tile takes nothing from the
-// other rows: a padding row may hold anything. routed: tile tg.x reads the matrix TILE[tg.x] of the stack W.
+// other rows: a padding row may hold anything. routed: tile tg.x reads the matrix TILE[tg.x] of the stack W. With f32
+// weights, unpacked ones, W starts at expert e0, whose first tile is AT[chunk].
 #ifdef __HAVE_TENSOR__
 
 // A chain is one run of the tensor matmul over an eighth of the inputs: like the matrix unit it fuses in input
 // order (the tests compare its bits with the streaming kernels). The partial sums are added in registers.
-kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const bfloat * W [[buffer(2)]],
+template <typename T>
+kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const T * W [[buffer(2)]],
                device float * Y [[buffer(3)]], device const float * R [[buffer(4)]], device const uint * TILE [[buffer(5)]],
-               uint3 tg [[threadgroup_position_in_grid]]) {
+               device const uint * AT [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]]) {
     const int k = a.n_in, per = k / 8;
-    const ulong at = (ulong) tg.x * 16 * a.n_out + tg.y * 32;
-    device float * x = (device float *) X + (ulong) tg.x * 16 * a.n_in;
-    device bfloat * w = (device bfloat *) W + ((ulong) (a.routed ? TILE[tg.x] : 0) * a.n_out + tg.y * 32) * a.n_in;
+    const uint tile = tg.x + (sizeof(T) == 4 && a.routed ? AT[a.chunk] : 0);
+    const ulong at = (ulong) tile * 16 * a.n_out + tg.y * 32;
+    device float * x = (device float *) X + (ulong) tile * 16 * a.n_in;
+    device T * w = (device T *) W + ((ulong) (a.routed ? TILE[tile] - a.e0 : 0) * a.n_out + tg.y * 32) * a.n_in;
     mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 32, static_cast<int>(dynamic_extent), false, true, false), execution_simdgroups<1>> op;
     auto tx = tensor(x, dextents<int32_t, 2>(per, 16), array<int, 2>({ 1, k }));
     auto tw = tensor(w, dextents<int32_t, 2>(per, 32), array<int, 2>({ 1, k }));
-    auto sum = op.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
-    auto part = op.get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    auto sum = op.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
+    auto part = op.template get_destination_cooperative_tensor<decltype(tx), decltype(tw), float>();
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < sum.get_capacity(); ++i) if (sum.is_valid_element(i)) sum[i] = 0.0f;
     for (int c = 0; c < 8; ++c) {
@@ -92,12 +190,13 @@ kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffe
 
 // Before Metal 4: a chain is a run of matrix multiply-accumulates, and adding is a multiplication by the identity
 // from the right, which is exact. Same bits, about three quarters of the speed.
-kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const bfloat * W [[buffer(2)]],
+template <typename T>
+kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const T * W [[buffer(2)]],
                device float * Y [[buffer(3)]], device const float * R [[buffer(4)]], device const uint * TILE [[buffer(5)]],
-               uint3 tg [[threadgroup_position_in_grid]]) {
-    const uint t0 = tg.x * 16, o0 = tg.y * 32, per = a.n_in / 64;
+               device const uint * AT [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]]) {
+    const uint tile = tg.x + (sizeof(T) == 4 && a.routed ? AT[a.chunk] : 0), t0 = tile * 16, o0 = tg.y * 32, per = a.n_in / 64;
     device const float * x = X + (ulong) t0 * a.n_in;
-    device const bfloat * w = W + ((ulong) (a.routed ? TILE[tg.x] : 0) * a.n_out + o0) * a.n_in;
+    device const T * w = W + ((ulong) (a.routed ? TILE[tile] - a.e0 : 0) * a.n_out + o0) * a.n_in;
     const simdgroup_float8x8 one = simdgroup_float8x8(1.0f);
     simdgroup_float8x8 ms[8], mp[8];
     for (uint i = 0; i < 8; ++i) ms[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
@@ -107,7 +206,7 @@ kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffe
             simdgroup_float8x8 mx[2];
             for (uint r = 0; r < 2; ++r) simdgroup_load(mx[r], x + (ulong) r * 8 * a.n_in + 8 * b, a.n_in);
             for (uint j = 0; j < 4; ++j) {
-                simdgroup_bfloat8x8 mw;
+                simdgroup_matrix<T, 8, 8> mw;
                 simdgroup_load(mw, w + (ulong) j * 8 * a.n_in + 8 * b, a.n_in, 0, true);
                 for (uint r = 0; r < 2; ++r) simdgroup_multiply_accumulate(mp[r * 4 + j], mx[r], mw, mp[r * 4 + j]);
             }
@@ -127,18 +226,41 @@ kernel void mm(constant MmArgs & a [[buffer(0)]], device const float * X [[buffe
 
 #endif
 
+#define MM(name, T) \
+    template [[host_name(name)]] kernel void mm<T>(constant MmArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const T * W [[buffer(2)]], \
+                                                   device float * Y [[buffer(3)]], device const float * R [[buffer(4)]], device const uint * TILE [[buffer(5)]], \
+                                                   device const uint * AT [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]]);
+MM("mm", bfloat)
+MM("mm_f32", float)
+
+struct UnpackArgs { uint n_in; uint n_out; uint row0; uint routed; uint e0; };
+
+// F = the weights of the rows from row0 on, of the matrices of the stack W from e0 on, in f32; a thread unpacks 32.
+// routed: not of the experts without a token.
+kernel void unpack(constant UnpackArgs & a [[buffer(0)]], device const uchar * W [[buffer(1)]], device float4 * F [[buffer(2)]],
+                   device const uint * CNT [[buffer(3)]], uint3 gid [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
+    const uint e = a.e0 + gid.z;
+    if (a.routed && CNT[e] == 0) return;
+    device const uchar * row = W + ((ulong) e * a.n_out + a.row0 + gid.y) * row_bytes(T0, a.n_in);
+    device float4 * out = F + ((ulong) gid.z * grid.y + gid.y) * (a.n_in / 4) + gid.x * 8;
+    for (uint r = 0; r < 32; r += group_of(T0)) {
+        const group g = group_at(T0, row, gid.x * 32 + r);
+        for (uint j = 0; j < group_of(T0); j += 4) out[(r + j) / 4] = weights(T0, g, j);
+    }
+}
+
 struct SvArgs { uint n_in; uint n_out; uint res; };
 
-// One token: Y_i[o] = (R[o] +) X . W_i[o] for the matrix i = tg.y of up to three. One simdgroup streams 4 rows,
+// One token: Y_i[o] = (R[o] +) X . W_i[o] for the matrix i = tg.y of up to three of one type. One simdgroup streams 4 rows,
 // a lane owns one chain of one row.
-kernel void sv(constant SvArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const ushort * W0 [[buffer(2)]],
-               device const ushort * W1 [[buffer(3)]], device const ushort * W2 [[buffer(4)]], device float * Y0 [[buffer(5)]],
+kernel void sv(constant SvArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const uchar * W0 [[buffer(2)]],
+               device const uchar * W1 [[buffer(3)]], device const uchar * W2 [[buffer(4)]], device float * Y0 [[buffer(5)]],
                device float * Y1 [[buffer(6)]], device float * Y2 [[buffer(7)]], device const float * R [[buffer(8)]],
                uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
     const uint row = tg.x * 4 + ti / 8, c = ti % 8, per = a.n_in / 8;
-    device const ushort * W = tg.y == 0 ? W0 : tg.y == 1 ? W1 : W2;
+    device const uchar * W = tg.y == 0 ? W0 : tg.y == 1 ? W1 : W2;
     device float * Y = tg.y == 0 ? Y0 : tg.y == 1 ? Y1 : Y2;
-    const float s = fold8(chain(X + c * per, W + (ulong) row * a.n_in + c * per, per), ti);
+    const float s = fold8(chain(T0, X + c * per, W + row * row_bytes(T0, a.n_in), c * per, per), ti);
     if (c == 0) Y[row] = a.res ? R[row] + s : s;
 }
 
@@ -521,6 +643,24 @@ kernel void expert_rows(constant GroupArgs & a [[buffer(0)]], device const uint 
     }
 }
 
+struct ChunkArgs { uint per; uint n_expert; uint up_blocks; uint down_blocks; };
+
+// For the experts unpacked per at a time: GRID[chunk] = the grids of the routed matrix kernels over its tiles,
+// AT[chunk] = the first of them
+kernel void expert_chunks(constant ChunkArgs & a [[buffer(0)]], device const uint * CNT [[buffer(1)]], device uint * GRID [[buffer(2)]],
+                          device uint * AT [[buffer(3)]], uint chunk [[thread_position_in_grid]]) {
+    uint at = 0, n = 0;
+    for (uint e = 0; e < min((chunk + 1) * a.per, a.n_expert); ++e) {
+        const uint tiles = (CNT[e] + 15) / 16;
+        if (e < chunk * a.per) at += tiles;
+        else n += tiles;
+    }
+    AT[chunk] = at;
+    device uint * g = GRID + chunk * 6;
+    g[0] = n; g[1] = a.up_blocks; g[2] = 1;
+    g[3] = n; g[4] = a.down_blocks; g[5] = 1;
+}
+
 struct RowsArgs { uint c4; uint grouped; uint n_used; uint shared; uint res; };
 
 // XG[row] = XN[SRC[row]], zero for a padding row
@@ -556,26 +696,41 @@ kernel void moe_mix(constant RowsArgs & a [[buffer(0)]], device const float4 * D
 
 // ---- feed-forward of one token
 
+// chain over the same inputs for a row of each of two matrices
+static inline void chain2(uint TU, uint TG, device const float * x, device const uchar * wu, device const uchar * wg, uint at, uint n, thread float & pu, thread float & pg) {
+    group gu = {}, gg = {};
+    for (uint b = 0; b < n; b += 8) {
+        const uint i = at + b;
+        if (b == 0 || i % group_of(TU) == 0) gu = group_at(TU, wu, i);
+        if (b == 0 || i % group_of(TG) == 0) gg = group_at(TG, wg, i);
+        for (uint j = 0; j < 8; j += 4) {
+            const float4 v = *(device const packed_float4 *) (x + b + j);
+            pu = chain4(v, weights(TU, gu, i % group_of(TU) + j), pu);
+            pg = chain4(v, weights(TG, gg, i % group_of(TG) + j), pg);
+        }
+    }
+}
+
 struct FfnInArgs { uint n_in; uint rows; uint n_routed; };
 
 // A[slot][row] = silu(X . Wg[row]) * (X . Wu[row]). Slot tg.y < n_routed reads the matrices SEL[slot] of the expert
 // stacks, the slots after them read consecutive runs of `rows` rows of the dense pair. One simdgroup streams
 // 4 rows of both matrices.
-kernel void ffn_in(constant FfnInArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const ushort * WU_E [[buffer(2)]],
-                   device const ushort * WG_E [[buffer(3)]], device const ushort * WU_D [[buffer(4)]], device const ushort * WG_D [[buffer(5)]],
+kernel void ffn_in(constant FfnInArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const uchar * WU_E [[buffer(2)]],
+                   device const uchar * WG_E [[buffer(3)]], device const uchar * WU_D [[buffer(4)]], device const uchar * WG_D [[buffer(5)]],
                    device const uint * SEL [[buffer(6)]], device float * A [[buffer(7)]],
                    uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
     const uint slot = tg.y, row = tg.x * 4 + ti / 8, c = ti % 8, per = a.n_in / 8;
     const bool routed = slot < a.n_routed;
-    const ulong at = ((ulong) (routed ? SEL[slot] : slot - a.n_routed) * a.rows + row) * a.n_in + c * per;
+    const ulong at = (ulong) (routed ? SEL[slot] : slot - a.n_routed) * a.rows + row;
     device const float * x = X + c * per;
-    device const ushort * wu = (routed ? WU_E : WU_D) + at;
-    device const ushort * wg = (routed ? WG_E : WG_D) + at;
     float pu = 0, pg = 0;
-    for (uint b = 0; b < per; b += 8) for (uint j = 0; j < 8; ++j) {
-        const float v = x[b + j];
-        pu = fma(v, bf(wu[b + j]), pu);
-        pg = fma(v, bf(wg[b + j]), pg);
+    if (T0 == T2 && T1 == T3) {
+        chain2(T0, T1, x, (routed ? WU_E : WU_D) + at * row_bytes(T0, a.n_in), (routed ? WG_E : WG_D) + at * row_bytes(T1, a.n_in), c * per, per, pu, pg);
+    } else if (routed) {
+        chain2(T0, T1, x, WU_E + at * row_bytes(T0, a.n_in), WG_E + at * row_bytes(T1, a.n_in), c * per, per, pu, pg);
+    } else {
+        chain2(T2, T3, x, WU_D + at * row_bytes(T2, a.n_in), WG_D + at * row_bytes(T3, a.n_in), c * per, per, pu, pg);
     }
     const float u = fold8(pu, ti), g = fold8(pg, ti);
     if (c == 0) A[slot * a.rows + row] = swiglu(g, u);
@@ -585,8 +740,8 @@ struct MoeOutArgs { uint n_ff; uint n_ffs; uint n_out; uint n_used; uint res; };
 
 // Y[o] = (R[o] +) sum over the selections in rank order of WSEL[k] * (A[k] . WD_E[SEL[k]][o]) + A[n_used] . WD_S[o].
 // One simdgroup per output: 4 dot products at a time, the selections first, the shared expert last.
-kernel void moe_out(constant MoeOutArgs & a [[buffer(0)]], device const float * A [[buffer(1)]], device const ushort * WD_E [[buffer(2)]],
-                    device const ushort * WD_S [[buffer(3)]], device const uint * SEL [[buffer(4)]], device const float * WSEL [[buffer(5)]],
+kernel void moe_out(constant MoeOutArgs & a [[buffer(0)]], device const float * A [[buffer(1)]], device const uchar * WD_E [[buffer(2)]],
+                    device const uchar * WD_S [[buffer(3)]], device const uint * SEL [[buffer(4)]], device const float * WSEL [[buffer(5)]],
                     device const float * R [[buffer(6)]], device float * Y [[buffer(7)]],
                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
     const uint row = tg.x, c = ti % 8, per = a.n_ff / 8, per_s = a.n_ffs / 8;
@@ -594,8 +749,8 @@ kernel void moe_out(constant MoeOutArgs & a [[buffer(0)]], device const float * 
     for (uint pass = 0; pass < 2; ++pass) {
         const uint k = pass * 4 + ti / 8;
         float p = 0;
-        if (k < a.n_used) p = chain(A + k * a.n_ff + c * per, WD_E + ((ulong) SEL[k] * a.n_out + row) * a.n_ff + c * per, per);
-        else if (k == a.n_used) p = chain(A + k * a.n_ff + c * per_s, WD_S + (ulong) row * a.n_ffs + c * per_s, per_s);
+        if (k < a.n_used) p = chain(T0, A + k * a.n_ff + c * per, WD_E + ((ulong) SEL[k] * a.n_out + row) * row_bytes(T0, a.n_ff), c * per, per);
+        else if (k == a.n_used) p = chain(T1, A + k * a.n_ff + c * per_s, WD_S + row * row_bytes(T1, a.n_ffs), c * per_s, per_s);
         d[pass] = fold8(p, ti);
     }
     float m = 0;
