@@ -74,5 +74,10 @@ bool engine_orient(const engine * e);
 // [rows][n_embd], the features of the global views the decoder got in the last run; empty before a run and for
 // Unlimited-OCR-2
 std::vector<float> engine_features(engine * e, size_t rows);
+// after a run with max_new_tokens = 0 it holds the prompt, and the caller steps it (dec.h)
+struct decoder;
+struct gpu;
+decoder * engine_decoder(engine * e);
+gpu *     engine_gpu(engine * e);
 
 } // namespace eng

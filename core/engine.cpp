@@ -187,6 +187,9 @@ std::vector<float> engine_features(engine * e, size_t rows) {
     return f;
 }
 
+decoder * engine_decoder(engine * e) { return e->dec; }
+gpu *     engine_gpu(engine * e) { return e->g; }
+
 static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err);
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {

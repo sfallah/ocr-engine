@@ -30,7 +30,7 @@ struct decoder {
     uint32_t  n_ctx = 0, n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_ff_exp = 0;
     uint32_t  win = 0, n_seq = 0;   // sliding window, 0 for none; the longest sequence, n_ctx or with a window the model's context
     float     eps = 0;
-    bool      keep = false;
+    bool      keep = false, keep_picks = false;
     bool      kv16 = false;   // f16 cache
     std::vector<layer_w> layers;
     gweight   tok_embd, out_norm, head, newline, separator;
@@ -44,6 +44,7 @@ struct decoder {
     std::vector<gbuf> scratch;
     std::vector<gbuf> hid;       // embeddings and layer outputs; two alternate unless all are kept
     gbuf   slots, xn, q, att, x1, sh, u, gt, xg, down, log, sel, wsel;
+    gbuf   picks;                // keep_picks: sel of every layer, sel one of them
     gbuf   kf, vf;               // f16 cache: the keys and values of a prefill in f32, rounded once stored
 
     uint32_t n_pos = 0;          // positions of the sequence
@@ -123,7 +124,7 @@ void reserve(decoder * d, uint32_t n) {
     d->u = buf(wide); d->gt = buf(wide);
     d->xg = buf(grouped * c); d->down = buf(grouped * c);
     d->log = buf((size_t) n * d->n_expert);
-    d->sel = buf(picks); d->wsel = buf(picks);
+    d->sel = d->picks = buf(picks * (d->keep_picks ? d->n_layer : 1)); d->wsel = buf(picks);
     if (d->dash) { d->iq = buf(rows * DASH_DIM); d->qp = buf(n); d->dsel = buf((size_t) n * sizeof(dash_sel) / 4); }
     dec_ops_reserve(d->ops, n);
     d->cap = n;
@@ -257,6 +258,7 @@ void moe(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t n) {
 // A decode step fuses each norm with the op after it; the backend gives the same bits either way.
 void layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t pos0) {
     const layer_w & w = d->layers[il];
+    if (d->keep_picks) d->sel = at(d->picks, (size_t) il * n * d->n_used);
     if (n == 1 && !d->dash) {
         const uint32_t r = cache_row(d, pos0);
         op_dec_attn_in_step(d->ops, x, w.attn_norm, d->xn, w.q, w.k, w.v, d->rope, d->q, cache(d, d->kc, il, r), cache(d, d->vc, il, r), pos0);
@@ -597,6 +599,19 @@ gbuf dec_hidden(decoder * d, uint32_t il) { return d->hid[il + 1]; }
 gbuf dec_cache(decoder * d, uint32_t il, bool values) { return cache(d, values ? d->vc : d->kc, il, 0); }
 uint32_t dec_cache_row(const decoder * d, uint32_t pos) { return cache_row(d, pos); }
 gbuf dec_picks(decoder * d) { return d->sel; }
+
+void dec_keep_picks(decoder * d) {
+    const uint32_t n = d->cap;
+    d->keep_picks = true;
+    d->cap = 0;
+    reserve(d, n);
+}
+
+gbuf dec_layer_picks(decoder * d, uint32_t il, uint32_t n) {
+    return d->keep_picks && d->layers[il].router.b.id ? at(d->picks, (size_t) il * n * d->n_used) : gbuf();
+}
+
+uint32_t dec_n_used(const decoder * d) { return d->n_used; }
 
 void dec_embed(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, gbuf y) {
     reserve(d, (uint32_t) plan.slots.size());

@@ -75,6 +75,11 @@ gbuf     dec_cache(decoder * d, uint32_t il, bool values);
 uint32_t dec_cache_row(const decoder * d, uint32_t pos);
 // [n][n_used] u32, the experts of the last routing, the best first
 gbuf dec_picks(decoder * d);
+// From the next prefill on the experts of every layer are kept: those of layer il in the last pass, which had n
+// positions (a decode step 1); none for a dense layer.
+void     dec_keep_picks(decoder * d);
+gbuf     dec_layer_picks(decoder * d, uint32_t il, uint32_t n);
+uint32_t dec_n_used(const decoder * d);
 
 // The stages on their own. They use the sequence state: start a new sequence afterwards. Positions are 0..n-1,
 // generated ones from n_ref on. A token-major buffer of the caller holds dec_rows(n) rows. One row runs the
