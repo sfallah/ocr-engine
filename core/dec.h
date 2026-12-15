@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,22 @@ gbuf dec_picks(decoder * d);
 void     dec_keep_picks(decoder * d);
 gbuf     dec_layer_picks(decoder * d, uint32_t il, uint32_t n);
 uint32_t dec_n_used(const decoder * d);
+
+// Calibration: a prefill calls the watcher with the input of every matrix a quantizer may touch, rows x width of x,
+// which holds them during the call only. il is the layer, for the head the number of layers.
+enum dec_input {
+    DEC_IN_ATTN,         // q, k, v
+    DEC_IN_ATTN_OUT,
+    DEC_IN_FFN,          // up and gate of the dense FFN, or of the shared and the routed experts: dec_picks has the experts
+    DEC_IN_FFN_DOWN,     // of the dense FFN or the shared expert
+    DEC_IN_EXPERT_DOWN,  // of the routed experts, a row per selection: row dec_picks_rows[position][rank]
+    DEC_IN_HEAD,
+};
+using dec_watcher = std::function<void(dec_input what, uint32_t il, gbuf x, uint32_t rows, uint32_t width)>;
+void     dec_watch(decoder * d, dec_watcher w);   // none switches it off
+gbuf     dec_picks_rows(decoder * d);
+uint32_t dec_n_expert(const decoder * d);
+uint32_t dec_n_dense(const decoder * d);          // leading layers without routed experts
 
 // The stages on their own. They use the sequence state: start a new sequence afterwards. Positions are 0..n-1,
 // generated ones from n_ref on. A token-major buffer of the caller holds dec_rows(n) rows. One row runs the

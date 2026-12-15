@@ -91,6 +91,8 @@ void dec_ops_close(dec_ops * o) {
 // every expert's tokens padded to whole tiles
 size_t dec_grouped_rows(const dec_ops * o, uint32_t n) { return dec_rows((size_t) n * o->dm.n_used + 15 * o->dm.n_expert); }
 
+gbuf dec_group_rows(const dec_ops * o) { return o->row; }
+
 void dec_ops_reserve(dec_ops * o, uint32_t n) {
     if (n <= o->cap) return;
     const size_t scores = dec_rows(std::min(n, Q_BLOCK)) * o->dm.n_head * n * 4;   // op_dec_attn's, at most

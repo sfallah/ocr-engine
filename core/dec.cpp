@@ -54,6 +54,7 @@ struct decoder {
     bool     warm = false;       // a step ran since the last prefill
     bool     prof = false;
     double   prof_ms[DEC_T_COUNT] = {};
+    dec_watcher watch;
 
     // routed attention (Unlimited-OCR-2): the rotation table holds the rows of the sequence's page coordinates
     bool        dash = false;
@@ -105,6 +106,10 @@ void mark(decoder * d, dec_stage s) {
     if (!d->prof) return;
     gpu_sync(d->g);
     d->prof_ms[s] += gpu_last_ms(d->g);
+}
+
+void watch(decoder * d, dec_input what, uint32_t il, gbuf x, uint32_t rows, uint32_t width) {
+    if (d->watch && rows > 1) d->watch(what, il, x, rows, width);
 }
 
 void reserve(decoder * d, uint32_t n) {
@@ -182,6 +187,7 @@ void attention(decoder * d, uint32_t il, gbuf xn, gbuf r, gbuf y, uint32_t n, ui
         route(d, il, d->iq, ikc(d, il, 0), d->dsel, {}, n, pos0);
         op_dec_dash_attn(d->ops, d->q, cache(d, d->kc, il, 0), cache(d, d->vc, il, 0), d->dsel, d->att, n, pos0, d->kv16);
         mark(d, DEC_T_ATTN);
+        watch(d, DEC_IN_ATTN_OUT, il, d->att, n, c);
         op_dec_linear(d->ops, d->att, w.o, y, r, n, c, c);
         mark(d, DEC_T_ATTN_OUT);
         return;
@@ -199,6 +205,7 @@ void attend(decoder * d, uint32_t il, gbuf r, gbuf y, uint32_t n, uint32_t pos0)
     attn_core(d, d->q, own ? d->kf : cache(d, d->kc, il, 0), own ? d->vf : cache(d, d->vc, il, 0), d->att, n, pos0, d->n_ref,
               std::max(d->n_ctx - d->n_ref, 1u), d->kv16 && !own);
     mark(d, DEC_T_ATTN);
+    watch(d, DEC_IN_ATTN_OUT, il, d->att, n, c);
     op_dec_linear(d->ops, d->att, w.o, y, r, n, c, c);
     mark(d, DEC_T_ATTN_OUT);
 }
@@ -214,6 +221,7 @@ void dense_ffn(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t
         op_dec_swiglu(d->ops, d->gt, d->u, d->gt, n, w.n_ff);
     }
     mark(d, DEC_T_FFN_IN);
+    watch(d, DEC_IN_FFN_DOWN, (uint32_t) (&w - d->layers.data()), d->gt, n, w.n_ff);
     op_dec_linear(d->ops, d->gt, w.down, y, r, n, w.n_ff, c);
     mark(d, DEC_T_FFN_OUT);
 }
@@ -224,6 +232,7 @@ void routed(decoder * d, const layer_w & w, gbuf xn, gbuf sel, uint32_t n) {
     mark(d, DEC_T_ROUTE);
     op_dec_routed_in(d->ops, d->xg, w.up_e, w.gate_e, d->u, d->gt, n);
     mark(d, DEC_T_FFN_IN);
+    watch(d, DEC_IN_EXPERT_DOWN, (uint32_t) (&w - d->layers.data()), d->gt, (uint32_t) dec_grouped_rows(d->ops, n), d->n_ff_exp);
     op_dec_routed_out(d->ops, d->gt, w.down_e, d->down, n);
     mark(d, DEC_T_FFN_OUT);
 }
@@ -266,13 +275,16 @@ void layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t pos0) 
         attend(d, il, x, d->x1, n, pos0);
     } else {
         op_dec_rmsnorm(d->ops, x, w.attn_norm, d->xn, n);
+        watch(d, DEC_IN_ATTN, il, d->xn, n, d->n_embd);
         attention(d, il, d->xn, x, d->x1, n, pos0);
     }
     if (w.router.b.id) {
         op_dec_norm_router(d->ops, d->x1, w.ffn_norm, d->xn, w.router, d->log, d->sel, d->wsel, n);
+        watch(d, DEC_IN_FFN, il, d->xn, n, d->n_embd);
         moe_routed(d, w, d->xn, d->x1, y, n);
     } else {
         op_dec_rmsnorm(d->ops, d->x1, w.ffn_norm, d->xn, n);
+        watch(d, DEC_IN_FFN, il, d->xn, n, d->n_embd);
         dense_ffn(d, w, d->xn, d->x1, y, n);
     }
 }
@@ -280,6 +292,10 @@ void layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t pos0) 
 // n positions from pos0 on, embeddings in hidden(0); leaves the logits of the last one
 void forward(decoder * d, uint32_t n, uint32_t pos0) {
     for (uint32_t il = 0; il < d->n_layer; il++) layer(d, il, hidden(d, il), hidden(d, il + 1), n, pos0);
+    if (d->watch && n > 1) {
+        op_dec_rmsnorm(d->ops, hidden(d, d->n_layer), d->out_norm, d->xn, n);
+        watch(d, DEC_IN_HEAD, d->n_layer, d->xn, n, d->n_embd);
+    }
     op_dec_norm_linear_step(d->ops, at(hidden(d, d->n_layer), (size_t) (n - 1) * d->n_embd), d->out_norm, d->hn, d->head, d->logits, d->n_vocab);
     mark(d, DEC_T_HEAD);
     d->n_pos = pos0 + n;
@@ -612,6 +628,15 @@ gbuf dec_layer_picks(decoder * d, uint32_t il, uint32_t n) {
 }
 
 uint32_t dec_n_used(const decoder * d) { return d->n_used; }
+
+void dec_watch(decoder * d, dec_watcher w) { d->watch = std::move(w); }
+gbuf dec_picks_rows(decoder * d) { return dec_group_rows(d->ops); }
+uint32_t dec_n_expert(const decoder * d) { return d->n_expert; }
+uint32_t dec_n_dense(const decoder * d) {
+    uint32_t n = 0;
+    while (n < d->n_layer && !d->layers[n].router.b.id) n++;
+    return n;
+}
 
 void dec_embed(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, gbuf y) {
     reserve(d, (uint32_t) plan.slots.size());

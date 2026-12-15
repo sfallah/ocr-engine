@@ -31,6 +31,8 @@ struct engine {
     decoder * dec = nullptr;
     uint32_t  n_ctx = 0;
     bool      grows = false;                  // n_ctx follows the document, up to the model's context
+    prompt_plan plan;                         // of the last run, with its features
+    gbuf      image, tiles;
     gbuf      feat;                           // the global views' features of the last run
     bool      dash = false;                   // Unlimited-OCR-2: routed attention, several pages
     int32_t   page_id = -1;
@@ -190,6 +192,25 @@ std::vector<float> engine_features(engine * e, size_t rows) {
 decoder * engine_decoder(engine * e) { return e->dec; }
 gpu *     engine_gpu(engine * e) { return e->g; }
 
+static bool start(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, std::string & err) {
+    e->plan = plan; e->image = image; e->tiles = tiles;
+    return dec_prefill(e->dec, plan, image, tiles, err);
+}
+
+bool engine_replay(engine * e, const std::vector<int32_t> & ids, std::string & err) {
+    prompt_plan plan = e->plan;
+    const uint32_t n_prompt = (uint32_t) plan.ids.size();
+    for (int32_t id : ids) {
+        plan.ids.push_back(id);
+        plan.slots.push_back({ SLOT_TOKEN, id });
+    }
+    if (e->window && plan.ids.size() > e->n_ctx) {
+        e->n_ctx = (uint32_t) std::min<size_t>(dec_rows(plan.ids.size()), e->ctx_len);
+        dec_grow(e->dec, e->n_ctx);
+    }
+    return dec_prefill_forced(e->dec, plan, e->image, e->tiles, n_prompt, err);
+}
+
 static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err);
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
@@ -252,7 +273,7 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
 static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err) {
     e->feat = image;
     double t0 = now_ms();
-    if (!dec_prefill(e->dec, plan, image, tiles, err)) return false;
+    if (!start(e, plan, image, tiles, err)) return false;
     gpu_sync(e->g);
     out.prefill_ms = now_ms() - t0;
 
@@ -398,7 +419,7 @@ bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
     out.encode_ms = now_ms() - t0;
 
     t0 = now_ms();
-    if (!dec_prefill(e->dec, plan, e->doc_global, tiles.empty() ? gbuf() : e->doc_tiles, err)) return false;
+    if (!start(e, plan, e->doc_global, tiles.empty() ? gbuf() : e->doc_tiles, err)) return false;
     gpu_sync(e->g);
     out.prefill_ms = now_ms() - t0;
 

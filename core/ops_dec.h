@@ -25,6 +25,7 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims);
 void      dec_ops_close(dec_ops * o);
 void      dec_ops_reserve(dec_ops * o, uint32_t n);          // for prefills of up to n positions
 size_t    dec_grouped_rows(const dec_ops * o, uint32_t n);   // rows of a buffer of the selections of n tokens grouped by expert
+gbuf      dec_group_rows(const dec_ops * o);                 // [n][n_used] u32, the row of each selection there after op_dec_group
 
 // y[t] = the row of slot t (kind, index as u32 pairs): token table, global or tile features, newline, separator
 void op_dec_embed(dec_ops * o, gbuf slots, gweight tok, gbuf global, gbuf tiles, gweight newline, gweight separator, gbuf y, uint32_t n);

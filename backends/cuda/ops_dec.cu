@@ -1220,6 +1220,8 @@ size_t dec_grouped_rows(const dec_ops * o, uint32_t n) {
     return (r + TR - 1) / TR * TR;
 }
 
+gbuf dec_group_rows(const dec_ops * o) { return o->row; }
+
 void dec_ops_reserve(dec_ops * o, uint32_t n) {
     if (n <= o->cap) return;
     uint32_t qb;

@@ -79,5 +79,8 @@ struct decoder;
 struct gpu;
 decoder * engine_decoder(engine * e);
 gpu *     engine_gpu(engine * e);
+// The prompt of the last run and ids after it in one prefill. Of ids that a run generated the last one is no position
+// yet; without it the prefill leaves the logits of the run's last step.
+bool engine_replay(engine * e, const std::vector<int32_t> & ids, std::string & err);
 
 } // namespace eng
