@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@ struct gpu {
     cudaGraphExec_t      replay = nullptr;  // the last recorded ops
     std::vector<char *>  bufs;              // index = gbuf.id, slot 0 unused
     std::vector<uint32_t> free_ids;
+    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> packed;   // model files laid out anew: a tensor's offset in the file -> in the buffer
     double               last_ms = 0;
 };
 

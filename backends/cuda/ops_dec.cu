@@ -20,11 +20,14 @@
 // The tiled kernels of a prefill run the chains one after the other over key blocks; a decode step runs them in
 // parallel and adds them in a second kernel. Keys that are not the query's are skipped, never multiplied by zero.
 //
+// Block-quantized weights have kernels and a summation order of their own: quant.cuh.
+//
 // Elementwise arithmetic is written with the _rn intrinsics where a contraction would change the bits between the
 // kernel of a prefill and that of a step.
 #include "cuda_ctx.h"
 #include "dec.h"
 #include "ops_dec.h"
+#include "quant.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -42,6 +45,7 @@ constexpr size_t   S_BUDGET = 512u << 20;   // bytes of scores per attention pas
 constexpr uint32_t N_PART = 128;   // runs of the vocabulary in the greedy choice
 constexpr uint32_t TR = 32;        // rows of a tile of the routed matrix kernel; the groups of the experts are padded to it
 constexpr uint32_t NONE = 0xffffffffu;
+constexpr size_t   MIX_ROWS = 16384;   // rows of a feed-forward step of mixed types
 constexpr int PIECES = 3;         // bf16 pieces of an activation: with three, x = hi + mid + lo exactly
 
 void require(bool ok, const char * what) {
@@ -271,6 +275,7 @@ __global__ void k_embed(const uint2 * slots, const uint16_t * tok, const float4 
         float4 v;
         switch (s.x) {
             case SLOT_TOKEN: {
+                if (!tok) return;   // k_q_embed writes it
                 const uint2 w = ((const uint2 *) tok)[at];
                 v = make_float4(bf_lo(w.x), bf_hi(w.x), bf_lo(w.y), bf_hi(w.y));
                 break;
@@ -927,6 +932,28 @@ __global__ void __launch_bounds__(32) k_moe_dots_step(const float * A, const uin
         }
 }
 
+// k_q_step over bf16 weights, for a layer that mixes them with quantized ones
+struct dots_args {
+    const float *    x;
+    uint32_t         x_stride, n_in, n_out;
+    const uint16_t * w;
+    const uint32_t * sel;
+    float *          y;
+};
+__global__ void __launch_bounds__(32) k_dots_step(dots_args a) {
+    extern __shared__ __align__(16) uint32_t xp[];
+    pdl_wait();
+    const uint32_t k = blockIdx.y, o0 = blockIdx.x * MD_R, lane = threadIdx.x;
+    uint32_t * st = xp + pieces_bytes(a.n_in) / 4;
+    const uint16_t * w = a.w + ((size_t) (a.sel ? a.sel[k] : k) * a.n_out + o0) * a.n_in;
+    warp_rows_start<MV_NS, MD_R>(w, a.n_in, a.n_in, st);
+    make_pieces(a.x + (size_t) k * a.x_stride, xp, a.n_in);
+    __syncwarp();
+    float out[MD_R / 8][2];
+    warp_rows<MV_NS, MD_R>(w, a.n_in, xp, a.n_in, st, out);
+    if (lane < 4) *(float2 *) (a.y + (size_t) k * a.n_out + o0 + 2 * lane) = make_float2(out[0][0], out[0][1]);
+}
+
 // y[o] = (r[o] +) (sum over the selections in rank order of wsel * D[k][o]) + D[n_used][o], as k_mix sums a prefill
 __global__ void k_moe_sum_step(const float * D, const float * wsel, const float * r, float * y, uint32_t n_out, uint32_t n_used) {
     pdl_wait();
@@ -1133,6 +1160,8 @@ __global__ void k_argmax_final(const float * PV, const uint32_t * PI, uint32_t *
     if (threadIdx.x == 0) id[0] = bi;
 }
 
+#include "quant.cuh"
+
 } // namespace
 
 struct dec_ops {
@@ -1144,9 +1173,14 @@ struct dec_ops {
     gbuf     row, src, tile;
     gbuf     done;   // blocks of the router of a token that are through
     gbuf     dash_s, dash_kp;   // routed attention: scores and key positions of a pass
+    gbuf     sums;              // quantized weights: k_group_sums of a prefill
+    size_t   sums_cap = 0;
+    gbuf     mix_u, mix_k, mix_v;   // of a decode step of a layer that mixes types: the up rows, f32 keys and values
 };
 
-bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16; }
+bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16 || quant_format_of(type).n; }
+
+size_t dec_row_bytes(uint32_t type, uint32_t n_in) { return quant_format_of(type).n ? quant_packed_bytes(type, quant_stored_width(type, n_in)) : (size_t) n_in * 2; }
 
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     require(dims.n_embd / dims.n_head == 128 && dims.n_expert == 64 && dims.n_used <= 7, "the decoder kernels need heads of 128, 64 experts, at most 7 picks");
@@ -1162,12 +1196,15 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     o->dots = gpu_alloc(g, (size_t) (dims.n_used + 1) * dims.n_embd * 4);
     o->done = gpu_alloc(g, 4);
     CUDA_CHECK(cudaMemsetAsync(cuda_ptr(g, o->done), 0, 4, g->stream));
+    o->mix_u = gpu_alloc(g, MIX_ROWS * 4);
+    o->mix_k = gpu_alloc(g, (size_t) dims.n_embd * 4);
+    o->mix_v = gpu_alloc(g, (size_t) dims.n_embd * 4);
     return o;
 }
 
 void dec_ops_close(dec_ops * o) {
     if (!o) return;
-    for (gbuf b : { o->scores, o->den, o->part, o->cnt, o->info, o->part_v, o->part_i, o->dots, o->row, o->src, o->tile, o->done, o->dash_s, o->dash_kp }) gpu_free(o->g, b);
+    for (gbuf b : { o->scores, o->den, o->part, o->cnt, o->info, o->part_v, o->part_i, o->dots, o->row, o->src, o->tile, o->done, o->dash_s, o->dash_kp, o->sums, o->mix_u, o->mix_k, o->mix_v }) gpu_free(o->g, b);
     delete o;
 }
 
@@ -1203,10 +1240,11 @@ void dec_ops_reserve(dec_ops * o, uint32_t n) {
 void op_dec_embed(dec_ops * o, gbuf slots, gweight tok, gbuf global, gbuf tiles, gweight newline, gweight separator, gbuf y, uint32_t n) {
     gpu * g = o->g;
     const uint32_t c4 = o->dm.n_embd / 4;
-    pdl_launch(g, k_embed, dim3(n), dim3(std::min(c4, 256u)), 0, cuda_ptr<uint2>(g, slots), cuda_ptr<uint16_t>(g, tok.b), global.id ? cuda_ptr<float4>(g, global) : nullptr,
+    pdl_launch(g, k_embed, dim3(n), dim3(std::min(c4, 256u)), 0, cuda_ptr<uint2>(g, slots), tok.type == TENSOR_BF16 ? cuda_ptr<uint16_t>(g, tok.b) : nullptr, global.id ? cuda_ptr<float4>(g, global) : nullptr,
                                                        tiles.id ? cuda_ptr<float4>(g, tiles) : nullptr, cuda_ptr<float4>(g, newline.b), cuda_ptr<float4>(g, separator.b),
                                                        cuda_ptr<float4>(g, y), c4);
     CUDA_LAUNCHED();
+    if (tok.type != TENSOR_BF16) with_quant(tok.type, [&](auto q) { launch_q_embed<decltype(q)>(g, cuda_ptr<uint2>(g, slots), cuda_ptr<uint8_t>(g, tok.b), cuda_ptr(g, y), n, c4 * 4); });
 }
 
 static void gemv(gpu * g, gbuf x, const gemv_args & a, uint32_t mats, const float * r, uint32_t n_in, uint32_t n_out, const float * gamma = nullptr, float eps = 0) {
@@ -1238,9 +1276,51 @@ static void gemm(gpu * g, const float * x, const uint16_t * w, float * y, const 
     CUDA_LAUNCHED();
 }
 
+// the sums of the groups of 32 inputs the offsets of w are for, or null
+static const float * group_sums(dec_ops * o, gbuf x, uint32_t type, uint32_t n, uint32_t n_in, const uint32_t * info) {
+    if (type != TENSOR_Q4_K && type != TENSOR_Q5_K && type != TENSOR_Q5_1) return nullptr;
+    gpu * g = o->g;
+    const size_t total = (size_t) n * (n_in / 32);
+    if (total > o->sums_cap) {
+        gpu_free(g, o->sums);
+        o->sums = gpu_alloc(g, total * 4);
+        o->sums_cap = total;
+    }
+    k_group_sums<<<(unsigned) ((total + 255) / 256), 256, 0, cuda_stream(g)>>>(cuda_ptr(g, x), cuda_ptr(g, o->sums), total, n_in / 32, info);
+    CUDA_LAUNCHED();
+    return cuda_ptr(g, o->sums);
+}
+
+// y[k][n_out] = x[k] . w[k] for the slots k of a decode step, x[k] = x + k * x_stride; w[k] is matrix sel[k] of the stack, or k
+static void dots_step(gpu * g, const float * x, uint32_t x_stride, gweight w, const uint32_t * sel, float * y, uint32_t n_in, uint32_t n_out, uint32_t slots) {
+    if (w.type != TENSOR_BF16) {
+        q_step_args a = {};
+        a.x = x; a.x_stride = x_stride; a.n_out = n_out; a.w = cuda_ptr<uint8_t>(g, w.b); a.sel = sel; a.y = y;
+        with_quant(w.type, [&](auto q) { launch_q_step<decltype(q)>(g, a, n_in, slots); });
+        return;
+    }
+    require(n_in % MV_KC == 0 && n_out % MD_R == 0, "a matrix shape the step kernels do not take");
+    const dots_args a = { x, x_stride, n_in, n_out, cuda_ptr<uint16_t>(g, w.b), sel, y };
+    pdl_launch(g, k_dots_step, dim3(n_out / MD_R, slots), dim3(32), pieces_bytes(n_in) + (size_t) MV_NS * MD_R * MV_LD * 4, a);
+    CUDA_LAUNCHED();
+}
+
+static void q_linear(dec_ops * o, gbuf x, const float * gamma, gweight w, gbuf y, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out) {
+    gpu * g = o->g;
+    const uint8_t * wp = cuda_ptr<uint8_t>(g, w.b);
+    if (n == 1) {
+        q_step_args a = {};
+        a.x = cuda_ptr(g, x); a.n_out = n_out; a.gamma = gamma; a.eps = o->dm.eps; a.w = wp; a.y = cuda_ptr(g, y); a.r = r;
+        with_quant(w.type, [&](auto q) { launch_q_step<decltype(q)>(g, a, n_in, 1); });
+        return;
+    }
+    const float * xg = group_sums(o, x, w.type, n, n_in, nullptr);
+    with_quant(w.type, [&](auto q) { launch_q_mm<decltype(q), 64, 64, 2, 2, 2>(g, cuda_ptr(g, x), xg, wp, cuda_ptr(g, y), r, n, n_in, n_out, nullptr, nullptr); });
+}
+
 void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, uint32_t n_in, uint32_t n_out) {
     gpu * g = o->g;
-    require(w.type == TENSOR_BF16, "bf16 weights only");
+    if (w.type != TENSOR_BF16) { q_linear(o, x, nullptr, w, y, r.id ? cuda_ptr(g, r) : nullptr, n, n_in, n_out); return; }
     const float * rp = r.id ? cuda_ptr(g, r) : nullptr;
     if (n == 1) {
         gemv_args a = {};
@@ -1283,7 +1363,38 @@ void op_dec_rmsnorm(dec_ops * o, gbuf x, gweight gamma, gbuf y, uint32_t n) {
     CUDA_LAUNCHED();
 }
 
-void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf, gweight wq, gweight wk, gweight wv, gbuf tab, gbuf q, gbuf k, gbuf v, uint32_t pos) {
+// op_dec_attn_in_step with quantized weights: the matrices of one type in one launch
+static void q_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, const gweight (&w)[3], gbuf tab, gbuf q, gbuf k, gbuf v, uint32_t pos) {
+    gpu * g = o->g;
+    const uint32_t c = o->dm.n_embd, hd = c / o->dm.n_head;
+    if (w[0].type == TENSOR_BF16 || w[1].type == TENSOR_BF16 || w[2].type == TENSOR_BF16) {
+        const bool f16 = o->dm.kv_f16;
+        const gbuf ky = f16 ? o->mix_k : k, vy = f16 ? o->mix_v : v;
+        op_dec_rmsnorm(o, x, gamma, xn, 1);
+        op_dec_linear(o, xn, w[0], q, {}, 1, c, c);
+        op_dec_linear(o, xn, w[1], ky, {}, 1, c, c);
+        op_dec_linear(o, xn, w[2], vy, {}, 1, c, c);
+        op_dec_rope(o, tab, q, ky, 1, pos);
+        if (f16) op_dec_store_kv(o, ky, vy, k, v, 1);
+        return;
+    }
+    bool done[3] = {};
+    for (uint32_t i = 0; i < 3; i++) {
+        if (done[i]) continue;
+        q_attn_args a = {};
+        uint32_t n = 0;
+        for (uint32_t j = i; j < 3; j++)
+            if (w[j].type == w[i].type) { a.w[n] = cuda_ptr<uint8_t>(g, w[j].b); a.mat[n++] = j; done[j] = true; }
+        with_quant(w[i].type, [&](auto t) {
+            using Q = decltype(t);
+            if (o->dm.kv_f16) launch_q_attn_in<Q>(g, cuda_ptr(g, x), cuda_ptr(g, gamma.b), o->dm.eps, a, n, cuda_ptr<float2>(g, tab), cuda_ptr(g, q), cuda_ptr<__half>(g, k), cuda_ptr<__half>(g, v), c, hd, pos);
+            else launch_q_attn_in<Q>(g, cuda_ptr(g, x), cuda_ptr(g, gamma.b), o->dm.eps, a, n, cuda_ptr<float2>(g, tab), cuda_ptr(g, q), cuda_ptr(g, k), cuda_ptr(g, v), c, hd, pos);
+        });
+    }
+}
+
+void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, gweight wq, gweight wk, gweight wv, gbuf tab, gbuf q, gbuf k, gbuf v, uint32_t pos) {
+    if (wq.type != TENSOR_BF16 || wk.type != TENSOR_BF16 || wv.type != TENSOR_BF16) { q_attn_in_step(o, x, gamma, xn, { wq, wk, wv }, tab, q, k, v, pos); return; }
     gpu * g = o->g;
     const uint32_t c = o->dm.n_embd, hd = c / o->dm.n_head;
     const dim3 grid(3 * (c / MV_R)), block(32);
@@ -1300,6 +1411,7 @@ void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf, gweight wq, g
 
 void op_dec_norm_linear_step(dec_ops * o, gbuf x, gweight gamma, gbuf, gweight w, gbuf y, uint32_t n_out) {
     gpu * g = o->g;
+    if (w.type != TENSOR_BF16) { q_linear(o, x, cuda_ptr(g, gamma.b), w, y, nullptr, 1, o->dm.n_embd, n_out); return; }
     gemv_args a = {};
     a.w[0] = cuda_ptr<uint16_t>(g, w.b);
     a.y[0] = cuda_ptr(g, y);
@@ -1376,9 +1488,31 @@ void op_dec_swiglu(dec_ops * o, gbuf gt, gbuf u, gbuf y, size_t rows, uint32_t c
     CUDA_LAUNCHED();
 }
 
+// op_dec_ffn_in_step for slots whose matrices come from one pair: sel[k] of the stacks, or runs of rows without sel
+static void q_ffn_in_step(dec_ops * o, gbuf x, gweight wu, gweight wg, const uint32_t * sel, float * a, uint32_t n_in, uint32_t rows, uint32_t slots) {
+    gpu * g = o->g;
+    if (!slots) return;
+    if (wu.type == wg.type && wu.type != TENSOR_BF16) {
+        with_quant(wu.type, [&](auto q) { launch_q_ffn_in<decltype(q)>(g, cuda_ptr(g, x), cuda_ptr<uint8_t>(g, wu.b), cuda_ptr<uint8_t>(g, wg.b), sel, a, n_in, rows, slots); });
+        return;
+    }
+    require((size_t) slots * rows <= MIX_ROWS, "a feed-forward shape the step kernels do not take");
+    float * u = cuda_ptr(g, o->mix_u);
+    dots_step(g, cuda_ptr(g, x), 0, wu, sel, u, n_in, rows, slots);
+    dots_step(g, cuda_ptr(g, x), 0, wg, sel, a, n_in, rows, slots);
+    const size_t total4 = (size_t) slots * rows / 4;
+    k_swiglu<<<(unsigned) ((total4 + 255) / 256), 256, 0, cuda_stream(g)>>>((const float4 *) a, (const float4 *) u, (float4 *) a, total4, nullptr, rows / 4);
+    CUDA_LAUNCHED();
+}
+
 void op_dec_ffn_in_step(dec_ops * o, gbuf x, gweight wu_e, gweight wg_e, gweight wu, gweight wg, gbuf sel, gbuf a,
                         uint32_t n_in, uint32_t rows, uint32_t n_routed, uint32_t n_slots) {
     gpu * g = o->g;
+    if (wu.type != TENSOR_BF16 || wg.type != TENSOR_BF16 || (n_routed && (wu_e.type != TENSOR_BF16 || wg_e.type != TENSOR_BF16))) {
+        q_ffn_in_step(o, x, wu_e, wg_e, cuda_ptr<uint32_t>(g, sel), cuda_ptr(g, a), n_in, rows, n_routed);
+        q_ffn_in_step(o, x, wu, wg, nullptr, cuda_ptr(g, a) + (size_t) n_routed * rows, n_in, rows, n_slots - n_routed);
+        return;
+    }
     require(n_in % MV_KC == 0 && rows % FI_R == 0, "a feed-forward shape the step kernels do not take");
     pdl_launch(g, k_ffn_in_step, dim3(rows / FI_R, n_slots), dim3(64), pieces_bytes(n_in) + 2 * (size_t) FI_NS * FI_R * MV_LD * 4, 
         cuda_ptr(g, x), cuda_ptr<uint16_t>(g, wu_e.b), cuda_ptr<uint16_t>(g, wg_e.b), cuda_ptr<uint16_t>(g, wu.b), cuda_ptr<uint16_t>(g, wg.b),
@@ -1391,8 +1525,14 @@ void op_dec_moe_out_step(dec_ops * o, gbuf a, gweight wd_e, gweight wd, gbuf sel
     const uint32_t c = o->dm.n_embd, nu = o->dm.n_used;
     require(n_ff % MV_KC == 0 && n_ffs % MV_KC == 0 && n_ffs >= n_ff && c % MD_R == 0, "a MoE shape the step kernels do not take");
     float * D = cuda_ptr(g, o->dots);
-    pdl_launch(g, k_moe_dots_step, dim3(c / MD_R, nu + 1), dim3(32), pieces_bytes(n_ffs) + (size_t) MV_NS * MD_R * MV_LD * 4, cuda_ptr(g, a), cuda_ptr<uint16_t>(g, wd_e.b), cuda_ptr<uint16_t>(g, wd.b),
-                                                                                      cuda_ptr<uint32_t>(g, sel), D, n_ff, n_ffs, c, nu);
+    if (wd_e.type == TENSOR_BF16 && wd.type == TENSOR_BF16) {
+        pdl_launch(g, k_moe_dots_step, dim3(c / MD_R, nu + 1), dim3(32), pieces_bytes(n_ffs) + (size_t) MV_NS * MD_R * MV_LD * 4, cuda_ptr(g, a), cuda_ptr<uint16_t>(g, wd_e.b), cuda_ptr<uint16_t>(g, wd.b),
+            cuda_ptr<uint32_t>(g, sel), D, n_ff, n_ffs, c, nu);
+        CUDA_LAUNCHED();
+    } else {
+        dots_step(g, cuda_ptr(g, a), n_ff, wd_e, cuda_ptr<uint32_t>(g, sel), D, n_ff, c, nu);
+        dots_step(g, cuda_ptr(g, a) + (size_t) nu * n_ff, 0, wd, nullptr, D + (size_t) nu * c, n_ffs, c, 1);
+    }
     pdl_launch(g, k_moe_sum_step, dim3((c + 127) / 128), dim3(128), 0, D, cuda_ptr(g, wsel), r.id ? cuda_ptr(g, r) : nullptr, cuda_ptr(g, y), c, nu);
     CUDA_LAUNCHED();
 }
@@ -1425,22 +1565,28 @@ void op_dec_group(dec_ops * o, gbuf xn, gbuf sel, gbuf xg, uint32_t n) {
     CUDA_LAUNCHED();
 }
 
+static void routed_mm(dec_ops * o, gbuf x, gweight w, gbuf y, uint32_t rows, uint32_t n_in, uint32_t n_out, const float * xg) {
+    gpu * g = o->g;
+    const uint32_t * tile = cuda_ptr<uint32_t>(g, o->tile), * info = cuda_ptr<uint32_t>(g, o->info);
+    if (w.type == TENSOR_BF16) gemm(g, cuda_ptr(g, x), cuda_ptr<uint16_t>(g, w.b), cuda_ptr(g, y), nullptr, rows, n_in, n_out, true, tile, info);
+    else with_quant(w.type, [&](auto q) { launch_q_mm<decltype(q), TR, 64, 1, 4, 2>(g, cuda_ptr(g, x), xg, cuda_ptr<uint8_t>(g, w.b), cuda_ptr(g, y), nullptr, rows, n_in, n_out, tile, info); });
+}
+
 void op_dec_routed_in(dec_ops * o, gbuf xg, gweight up_e, gweight gate_e, gbuf u, gbuf a, uint32_t n) {
     gpu * g = o->g;
     const uint32_t c = o->dm.n_embd, f = o->dm.n_ff_exp, rows = (uint32_t) dec_grouped_rows(o, n);
-    const uint32_t * tile = cuda_ptr<uint32_t>(g, o->tile), * info = cuda_ptr<uint32_t>(g, o->info);
-    gemm(g, cuda_ptr(g, xg), cuda_ptr<uint16_t>(g, up_e.b), cuda_ptr(g, u), nullptr, rows, c, f, true, tile, info);
-    gemm(g, cuda_ptr(g, xg), cuda_ptr<uint16_t>(g, gate_e.b), cuda_ptr(g, a), nullptr, rows, c, f, true, tile, info);
+    const uint32_t * info = cuda_ptr<uint32_t>(g, o->info);
+    const float * su = group_sums(o, xg, up_e.type, rows, c, info), * sg = su ? su : group_sums(o, xg, gate_e.type, rows, c, info);
+    routed_mm(o, xg, up_e, u, rows, c, f, su);
+    routed_mm(o, xg, gate_e, a, rows, c, f, sg);
     const size_t total4 = (size_t) rows * f / 4;
     k_swiglu<<<(unsigned) ((total4 + 255) / 256), 256, 0, cuda_stream(g)>>>(cuda_ptr<float4>(g, a), cuda_ptr<float4>(g, u), cuda_ptr<float4>(g, a), total4, info, f / 4);
     CUDA_LAUNCHED();
 }
 
 void op_dec_routed_out(dec_ops * o, gbuf a, gweight down_e, gbuf down, uint32_t n) {
-    gpu * g = o->g;
-    const uint32_t rows = (uint32_t) dec_grouped_rows(o, n);
-    gemm(g, cuda_ptr(g, a), cuda_ptr<uint16_t>(g, down_e.b), cuda_ptr(g, down), nullptr, rows, o->dm.n_ff_exp, o->dm.n_embd, true,
-         cuda_ptr<uint32_t>(g, o->tile), cuda_ptr<uint32_t>(g, o->info));
+    const uint32_t rows = (uint32_t) dec_grouped_rows(o, n), f = o->dm.n_ff_exp;
+    routed_mm(o, a, down_e, down, rows, f, o->dm.n_embd, group_sums(o, a, down_e.type, rows, f, cuda_ptr<uint32_t>(o->g, o->info)));
 }
 void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint32_t n) {
     gpu * g = o->g;

@@ -61,6 +61,11 @@ struct dec_ops {
 
 bool dec_ops_reads(uint32_t type) { return type == TENSOR_BF16 || quant_format_of(type).n; }
 
+size_t dec_row_bytes(uint32_t type, uint32_t n_in) {
+    const quant_format q = quant_format_of(type);
+    return q.n ? quant_stored_width(type, n_in) / q.n * q.bytes : (size_t) n_in * 2;
+}
+
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     dec_ops * o = new dec_ops;
     o->g = g;

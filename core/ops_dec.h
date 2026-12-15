@@ -19,6 +19,8 @@ struct dec_dims {
 
 // whether the kernels read matrices of this tensor_type
 bool      dec_ops_reads(uint32_t type);
+// from one row of n_in weights to the next where gpu_map puts them
+size_t    dec_row_bytes(uint32_t type, uint32_t n_in);
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims);
 void      dec_ops_close(dec_ops * o);
 void      dec_ops_reserve(dec_ops * o, uint32_t n);          // for prefills of up to n positions

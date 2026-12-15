@@ -94,6 +94,8 @@ gbuf gpu_map(gpu * g, const gguf_file & f, std::string & err) {
     return add_buffer(g, b);
 }
 
+gweight gpu_tensor(gpu *, gbuf file, const gguf_tensor & t) { return { { file.id, file.offset + t.offset }, t.type }; }
+
 id<MTLComputeCommandEncoder> metal_encoder(gpu * g) {
     if (!g->cb) {
         g->cb = [g->queue commandBuffer];

@@ -33,6 +33,14 @@ package, pinned in `tools/convert_requirements.txt`; no torch). It writes both f
 python tools/convert_hf_to_gguf.py path/to/Unlimited-OCR-2 --outdir models/
 ```
 
+The language model can also have quantized weights (Q8_0, Q6_K, Q5_K, Q4_K); the mmproj stays bf16. `ocr-quantize` makes
+such a file from the bf16 one, with one type for all matrices (`--preset q8|q6|q5|q4`) or a type per tensor
+(`--rules`). llama.cpp's Q4_K_M and Q5_K_M files work too.
+
+```sh
+build/ocr-quantize unlimited-ocr-bf16.gguf unlimited-ocr-q4.gguf --preset q4
+```
+
 ## Usage
 
 ```sh

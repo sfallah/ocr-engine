@@ -46,7 +46,8 @@ void  gpu_record_end(gpu * g);
 
 // the whole file on the device, without a copy where the backend can; the file must stay open
 gbuf  gpu_map(gpu * g, const gguf_file & f, std::string & err);
-inline gweight gpu_tensor(gbuf file, const gguf_tensor & t) { return { { file.id, file.offset + t.offset }, t.type }; }
+inline gweight gpu_tensor(gbuf file, const gguf_tensor & t) { return { { file.id, file.offset + t.offset }, t.type }; }   // of a file without block-quantized tensors
+gweight gpu_tensor(gpu * g, gbuf file, const gguf_tensor & t);   // of any file: CUDA lays quantized ones out anew
 
 // y[n][n_out] = x[n][n_in] W^T with W [n_out][n_in] as stored, bf16 or f32; n_in % 8 == 0, n_out % 64 == 0
 void op_gemm(gpu * g, gbuf x, gweight w, gbuf y, uint32_t n, uint32_t n_in, uint32_t n_out);

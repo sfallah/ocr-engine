@@ -65,9 +65,8 @@ void op_cases(const std::string & models, const std::string & goldens) {
         CHECK(t != nullptr && file.id);
         if (test_failures) return;
         const size_t n = x.shape[0], n_in = x.count() / n, n_out = want.count() / n;
-        gweight w = gpu_tensor(file, *t);
-        const quant_format q = quant_format_of(w.type);
-        if (k.par.count("expert")) w.b.offset += std::stoul(k.par.at("expert")) * n_out * (quant_stored_width(w.type, n_in) / q.n * q.bytes);
+        gweight w = gpu_tensor(g, file, *t);
+        if (k.par.count("expert")) w.b.offset += std::stoul(k.par.at("expert")) * n_out * dec_row_bytes(w.type, (uint32_t) n_in);
         const gbuf bx = put(g, x.as<float>(), n, n_in), by = put(g, nullptr, n, n_out);
         op_dec_linear(o, bx, w, by, {}, (uint32_t) n, (uint32_t) n_in, (uint32_t) n_out);
         const std::vector<float> got = get(g, by, n * n_out);

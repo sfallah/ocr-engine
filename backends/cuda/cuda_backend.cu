@@ -1,7 +1,10 @@
 // The CUDA backend: buffers, the model files on the device, and the shared ops of backend.h.
 #include "cuda_ctx.h"
+#include "quant.h"
 
+#include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace eng {
 
@@ -65,6 +68,7 @@ void gpu_free(gpu * g, gbuf b) {
     gpu_sync(g);
     CUDA_CHECK(cudaFree(g->bufs[b.id]));
     g->bufs[b.id] = nullptr;
+    g->packed.erase(b.id);
     g->free_ids.push_back(b.id);
 }
 
@@ -114,9 +118,71 @@ void gpu_sync(gpu * g) {
 
 double gpu_last_ms(const gpu * g) { return g->last_ms; }
 
+// A file with block-quantized tensors: their rows as quant_pack_row lays them out, each tensor on 128 bytes
+static gbuf map_packed(gpu * g, const gguf_file & f, std::string & err) {
+    const size_t CHUNK = 64u << 20;
+    std::vector<const gguf_tensor *> ts;
+    for (const auto & t : f.tensors()) ts.push_back(&t.second);
+    std::sort(ts.begin(), ts.end(), [](const gguf_tensor * a, const gguf_tensor * b) { return a->offset < b->offset; });
+    struct place { size_t at, row_in, row_out, rows; };
+    std::vector<place> ps;
+    size_t total = 0;
+    std::unordered_map<uint64_t, uint64_t> at;
+    for (const gguf_tensor * t : ts) {
+        const quant_format q = quant_format_of(t->type);
+        place p = { total, 0, 0, 1 };
+        if (q.n) {
+            p.row_in = t->dims[0] / q.n * q.bytes; p.row_out = quant_packed_bytes(t->type, t->dims[0]); p.rows = t->count() / t->dims[0];
+        } else {
+            p.row_in = p.row_out = t->count() * (t->type == TENSOR_F32 ? 4 : 2);
+        }
+        at[t->offset] = total;
+        ps.push_back(p);
+        total += (p.rows * p.row_out + 127) / 128 * 128;
+    }
+    char * d = nullptr, * host = nullptr;
+    if (cudaMalloc(&d, total) != cudaSuccess) { cudaGetLastError(); err = "not enough device memory for the model file"; return {}; }
+    if (cudaMallocHost(&host, CHUNK) != cudaSuccess) { cudaGetLastError(); cudaFree(d); err = "not enough host memory to load the model file"; return {}; }
+    gpu_sync(g);
+    const size_t n_thread = std::min<size_t>(8, std::max(1u, std::thread::hardware_concurrency()));
+    for (size_t i = 0; i < ts.size(); i++) {
+        const place & p = ps[i];
+        const bool block = quant_format_of(ts[i]->type).n;
+        if (!block) {
+            CUDA_CHECK(cudaMemcpyAsync(d + p.at, ts[i]->data, p.row_in, cudaMemcpyHostToDevice, g->stream));
+            CUDA_CHECK(cudaStreamSynchronize(g->stream));
+            continue;
+        }
+        const size_t per = CHUNK / p.row_out;
+        for (size_t r0 = 0; r0 < p.rows; r0 += per) {
+            const size_t rows = std::min(per, p.rows - r0), part = (rows + n_thread - 1) / n_thread;
+            const auto pack = [&](size_t k) {
+                for (size_t r = k * part; r < std::min(rows, (k + 1) * part); r++) quant_pack_row(ts[i]->type, ts[i]->data + (r0 + r) * p.row_in, (uint8_t *) host + r * p.row_out, ts[i]->dims[0]);
+            };
+            std::vector<std::thread> pool;
+            for (size_t k = 1; k < n_thread && rows >= 1024; k++) pool.emplace_back(pack, k);
+            if (pool.empty()) for (size_t k = 0; k < n_thread; k++) pack(k);
+            else pack(0);
+            for (std::thread & t : pool) t.join();
+            CUDA_CHECK(cudaMemcpyAsync(d + p.at + r0 * p.row_out, host, rows * p.row_out, cudaMemcpyHostToDevice, g->stream));
+            CUDA_CHECK(cudaStreamSynchronize(g->stream));
+        }
+    }
+    CUDA_CHECK(cudaFreeHost(host));
+    const gbuf b = add_buffer(g, d);
+    g->packed[b.id] = std::move(at);
+    return b;
+}
+
+gweight gpu_tensor(gpu * g, gbuf file, const gguf_tensor & t) {
+    const auto p = g->packed.find(file.id);
+    return { { file.id, p != g->packed.end() ? p->second.at(t.offset) : file.offset + t.offset }, t.type };
+}
+
 // a copy: the device cannot read the host mapping at full speed. Copies and fills go through the backend's stream:
 // a pageable cudaMemcpy on the legacy stream may return before its DMA is done and is not ordered with it.
 gbuf gpu_map(gpu * g, const gguf_file & f, std::string & err) {
+    for (const auto & t : f.tensors()) if (quant_format_of(t.second.type).n) return map_packed(g, f, err);
     // the tensors of a file share one offset mod 32 or more; the file goes where they start on 128 bytes, since the
     // GB10 streams weights 3 % slower half a line off and 35 % slower at 32 or 96
     const size_t pad = (128 - f.data_offset() % 128) % 128;

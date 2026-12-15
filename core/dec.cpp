@@ -394,7 +394,7 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
             if (err.empty()) err = "tensor " + name + " is missing or has an unexpected type or shape";
             return {};
         }
-        return gpu_tensor(file, *t);
+        return gpu_tensor(g, file, *t);
     };
     auto mat = [&](const std::string & name, uint64_t n_in, uint64_t n_out, uint64_t n_mat = 1) -> gweight {
         if (!err.empty()) return {};
@@ -403,7 +403,7 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         if (!t) why = "is missing";
         else if (is_weight_matrix(*t, n_in, n_out, n_mat, why) && !dec_ops_reads(t->type)) why = std::string("is ") + tensor_type_name(t->type) + ", which this backend cannot run yet";
         if (!why.empty()) { err = "tensor " + name + " " + why; return {}; }
-        return gpu_tensor(lm_buf, *t);
+        return gpu_tensor(g, lm_buf, *t);
     };
     err.clear();
     for (int64_t il = 0; il < n_layer; il++) {
