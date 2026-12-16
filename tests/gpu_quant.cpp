@@ -261,6 +261,7 @@ int main(int argc, char ** argv) {
         { "unl-base-grid-q5", "baidu/unlimited-ocr-q5.gguf", u, "base", { grid } },
         { "unl-base-grid-Q4_K_M", "baidu/unlimited-ocr-Q4_K_M.gguf", u, "base", { grid } },
         { "unl-base-grid-Q5_K_M", "baidu/unlimited-ocr-Q5_K_M.gguf", u, "base", { grid } },
+        { "unl-base-grid-q4m", "baidu/unlimited-ocr-q4m.gguf", u, "base", { grid } },
         { "unl-base-grid-q4", "baidu/unlimited-ocr-q4.gguf", u, "base", { grid } },
         { "unl-tables-q4", "baidu/unlimited-ocr-q4.gguf", u, "", { "paper-tables.png" } },
         { "unl-doc2-q4", "baidu/unlimited-ocr-q4.gguf", u, "", { p1, p2 } },
@@ -269,9 +270,12 @@ int main(int argc, char ** argv) {
         { "unl-far3-q4", "baidu/unlimited-ocr-q4.gguf", u, "", { p1, p2, p1 } },
         { "uocr2-test1-q4", "baidu/unlimited-ocr-2-q4.gguf", u2, "", { "test-1.jpeg" } },
         { "uocr2-doc3-q4", "baidu/unlimited-ocr-2-q4.gguf", u2, "", { p1, p2, p3 } },
+        { "uocr2-doc3-q4m", "baidu/unlimited-ocr-2-q4m.gguf", u2, "", { p1, p2, p3 } },
+        { "v1-grid-q4m", "deepseek-ai/deepseek-ocr-q4m.gguf", v1, "", { grid } },
         { "v1-grid-q4", "deepseek-ai/deepseek-ocr-q4.gguf", v1, "", { grid } },
         { "v1-small-grid-q4", "deepseek-ai/deepseek-ocr-q4.gguf", v1, "small", { grid } },
         { "v2-grid-q4", "deepseek-ai/deepseek-ocr-2-q4.gguf", v2, "", { grid } },
+        { "v2-grid-q4m", "deepseek-ai/deepseek-ocr-2-q4m.gguf", v2, "", { grid } },
     };
     if (only.empty() || only == "ops") op_cases(models, goldens);
     for (const page_set & s : sets) if (only.empty() || only == s.name) decoder_pass(s, models, goldens);

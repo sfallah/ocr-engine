@@ -33,13 +33,8 @@ package, pinned in `tools/convert_requirements.txt`; no torch). It writes both f
 python tools/convert_hf_to_gguf.py path/to/Unlimited-OCR-2 --outdir models/
 ```
 
-The language model can also have quantized weights (Q8_0, Q6_K, Q5_K, Q4_K); the mmproj stays bf16. `ocr-quantize` makes
-such a file from the bf16 one, with one type for all matrices (`--preset q8|q6|q5|q4`) or a type per tensor
-(`--rules`). llama.cpp's Q4_K_M and Q5_K_M files work too.
-
-```sh
-build/ocr-quantize unlimited-ocr-bf16.gguf unlimited-ocr-q4.gguf --preset q4
-```
+The language model can also have quantized weights (Q8_0, Q6_K, Q5_K, Q4_K); the mmproj stays bf16. See
+[Quantized weights](#quantized-weights). llama.cpp's Q4_K_M and Q5_K_M files work too.
 
 ## Usage
 
@@ -75,6 +70,80 @@ page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-
 | `--stats` | print token counts and timings to stderr |
 | `--kv-f32`, `--kv-f16` | the attention cache in f32 or f16; default f16, for Unlimited-OCR-2 f32 |
 | `--serve` | load once, then read one document a line from stdin (image paths separated by tabs) and answer each with `@@page <bytes>` and the text |
+
+## Quantized weights
+
+`ocr-quantize` makes a smaller language model from the bf16 file. Start with `q4m`:
+
+```sh
+build/ocr-quantize unlimited-ocr-bf16.gguf unlimited-ocr-q4m.gguf --preset q4m
+```
+
+| Preset | File | Speed against bf16 | Loss per token | |
+|---|---|---|---|---|
+| bf16 | 5.9 GB | 1 | 0 | the released weights |
+| `q8` | 3.1 GB | 1.4 to 1.5x | 0.09 to 0.25 | closest to bf16 |
+| `q6` | 2.5 GB | 1.6 to 1.7x | 0.5 to 1.5 | between `q8` and `q4m` |
+| **`q4m`** | 1.9 GB | 1.7 to 1.8x | 1.3 to 4.1 | mixed types, the recommended small file |
+| `q5` | 2.1 GB | 1.7 to 1.8x | 1.8 to 5.1 | `q4m` is smaller and loses less |
+| `q4` | 1.7 GB | 1.8 to 2.1x | 6.4 to 17 | smallest, only for Unlimited-OCR-2 |
+
+The ranges run over the four models. Speed: two pages with `--serve` on a DGX Spark, timed from outside; not measured on
+Apple silicon. Loss: mean KL divergence from bf16 x 1000, on 34 pages (and 3 documents for the Unlimited-OCR models).
+
+### Which file for what
+
+| | Unlimited-OCR-2 | Unlimited-OCR | DeepSeek-OCR | DeepSeek-OCR-2 |
+|---|---|---|---|---|
+| Same output as the original model | bf16 | bf16 | bf16 | bf16 |
+| Everyday pages | `q4m` | `q4m` | `q4m` | `q4m` |
+| Documents of several pages | `q4m` | `q4m` | - | - |
+| Large tables | `q4m` | `q4m`, better Unlimited-OCR-2 | `q4m` | `q4m` |
+| Formulas | `q4m` | `q4m` | `q8` | `q4m` |
+| Chinese | `q4m` | `q4m` | `q8` | bf16 |
+| Smallest | `q4` | `q4m` | `q4m` | `q4m` |
+
+Why not `q4m` everywhere, from the pages we tested:
+
+- Unlimited-OCR, tables: on a three-page table of legal rules every file repeats or invents rows, bf16 too.
+  Unlimited-OCR-2 reads that table well with every file.
+- DeepSeek-OCR, formulas: on one page `q4m` and `q6` wrote `T(l)` for `T_{(l)}`. `q8` and `q5` did not.
+- DeepSeek-OCR, Chinese: on one dense page bf16 and `q8` repeat the last sentence; `q4m`, `q6` and `q4` loop and lose most
+  of the text. `q5` read it well, but with more loss per token than `q6` that is probably chance.
+- DeepSeek-OCR, `--mode large`: on our test page `q4m` made slightly more errors than we allow and `q5` many more; `q8` and
+  `q6` were as good as bf16.
+- DeepSeek-OCR-2, Chinese: on that dense page every file repeats itself, bf16 the least. On another Chinese page `q4m` and
+  `q6` left out the two boxes beside the text.
+- Token limit: `q4` ran into it on a Chinese page with both DeepSeek models, `q5` on a three-page Chinese document with
+  Unlimited-OCR. `q4` repeated itself on that document on Apple silicon.
+
+These are few pages. Compare a file with bf16 on your own pages with `ocr-compare`.
+
+### What `q4m` quantizes
+
+The same in all four models. The layers are 0 to 11; layer 0 has a dense feed-forward block, layers 1 to 11 have 64 routed
+experts and two shared ones, stored as one block.
+
+| Group | Tensors | Layers | Type | bf16 | `q4m` |
+|---|---|---|---|---|---|
+| Token table | `token_embd` | - | Q4_K | 331 MB | 93 MB |
+| Routed experts, up and gate | `ffn_up_exps`, `ffn_gate_exps` | 1-11 | Q4_K | 3230 MB | 908 MB |
+| Routed experts, down | `ffn_down_exps` | 1-11 | Q5_K | 1615 MB | 634 MB |
+| Shared experts | `ffn_up_shexp`, `ffn_gate_shexp`, `ffn_down_shexp` | 1-11 | Q6_K | 151 MB | 62 MB |
+| Attention | `attn_q`, `attn_k`, `attn_v`, `attn_output` | 0-11 | Q6_K | 157 MB | 65 MB |
+| Dense block | `ffn_up`, `ffn_gate`, `ffn_down` | 0 | Q6_K | 53 MB | 22 MB |
+| Output head | `output` | - | Q6_K | 331 MB | 136 MB |
+| Norms, expert router | `*_norm`, `ffn_gate_inp` | all | f32, kept | 4 MB | 4 MB |
+| Attention routing, Unlimited-OCR-2 only | `dash_*` | 0-11 | bf16 and f32, kept | 8 MB | 8 MB |
+| Vision encoder and projector | the mmproj file | - | kept | - | - |
+
+The routed experts are most of the file, and a token uses only 6 of the 64. Their up and gate matrices lose little in four
+bits, the down matrices more, so those get five. The head and the attention are small, but in four bits they cause about
+half of the loss. The other presets use one type for all the groups that `q4m` quantizes. `q4m` is not llama.cpp's
+Q4_K_M, which spreads its types differently.
+
+Every file holds the rules it was made with (`ocr_engine.quantize.rules`). `--rules <file>` takes your own, one
+`<tensor> <type>` a line, for example `blk.*.attn_v.weight Q8_0`; the first match decides, and every matrix needs a rule.
 
 ## Tests
 

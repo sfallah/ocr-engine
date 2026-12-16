@@ -40,6 +40,19 @@ static void check_file(const std::string & path, std::set<uint32_t> want) {
     CHECK(types == want);
 }
 
+// q4m: the type of each matrix
+static void check_mix(const std::string & path) {
+    gguf_file f;
+    std::string err;
+    CHECK(f.open(path, err));
+    for (const auto & [name, t] : f.tensors()) {
+        if (t.type == TENSOR_F32 || name.find("dash_") != std::string::npos) continue;
+        const bool exps = name.find("_exps") != std::string::npos;
+        const uint32_t want = name.find("ffn_down_exps") != std::string::npos ? TENSOR_Q5_K : exps || name == "token_embd.weight" ? TENSOR_Q4_K : TENSOR_Q6_K;
+        CHECK_EQ(t.type, want);
+    }
+}
+
 int main(int argc, char ** argv) {
     const std::string dir = test_arg(argc, argv, 1);
     for (const char * m : { "/baidu/unlimited-ocr", "/deepseek-ai/deepseek-ocr", "/deepseek-ai/deepseek-ocr-2", "/baidu/unlimited-ocr-2" }) {
@@ -47,6 +60,8 @@ int main(int argc, char ** argv) {
         check_file(dir + m + "-q6.gguf", { TENSOR_Q6_K });
         check_file(dir + m + "-q5.gguf", { TENSOR_Q5_K });
         check_file(dir + m + "-q4.gguf", { TENSOR_Q4_K });
+        check_file(dir + m + "-q4m.gguf", { TENSOR_Q4_K, TENSOR_Q5_K, TENSOR_Q6_K });
+        check_mix(dir + m + "-q4m.gguf");
         const std::string theirs = dir + m;
         if (access((theirs + "-q8_0.gguf").c_str(), R_OK) == 0) check_file(theirs + "-q8_0.gguf", { TENSOR_Q8_0 });
         if (access((theirs + "-Q4_K_M.gguf").c_str(), R_OK) == 0) check_file(theirs + "-Q4_K_M.gguf", { TENSOR_Q4_K, TENSOR_Q5_0, TENSOR_Q6_K, TENSOR_Q8_0 });

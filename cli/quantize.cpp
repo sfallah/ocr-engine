@@ -1,4 +1,4 @@
-// ocr-quantize <in.gguf> <out.gguf> --preset q8|q6|q5|q4 | --rules <file> [--threads n]
+// ocr-quantize <in.gguf> <out.gguf> --preset q8|q6|q5|q4m|q4 | --rules <file> [--threads n]
 // Quantizes the matrices of a bf16 language-model GGUF; the vision side (mmproj) stays as it is. The same input and
 // rules give the same file on every machine.
 // Rules are lines "<tensor> <type>", the first match decides: the type is Q8_0, Q6_K, Q5_K, Q4_K or BF16 (kept), the
@@ -125,14 +125,18 @@ bool always_kept(const std::string & name) {
            (kind.size() >= norm.size() && kind.compare(kind.size() - norm.size(), norm.size(), norm) == 0);
 }
 
-// The starting presets: one type for every matrix.
+// One type for every matrix, or q4m: Q4_K for the routed experts (their down matrices Q5_K) and the token table, Q6_K
+// for the rest.
 bool preset_rules(const std::string & preset, std::string & text) {
     const char * type = preset == "q8" ? "Q8_0" : preset == "q6" ? "Q6_K" : preset == "q5" ? "Q5_K" : preset == "q4" ? "Q4_K" : nullptr;
-    if (!type) return false;
+    if (!type && preset != "q4m") return false;
     for (const char * name : { "output", "token_embd", "blk.*.attn_q", "blk.*.attn_k", "blk.*.attn_v", "blk.*.attn_output",
                                "blk.*.ffn_up", "blk.*.ffn_gate", "blk.*.ffn_down", "blk.*.ffn_up_shexp", "blk.*.ffn_gate_shexp",
-                               "blk.*.ffn_down_shexp", "blk.*.ffn_up_exps", "blk.*.ffn_gate_exps", "blk.*.ffn_down_exps" })
-        text += std::string(name) + ".weight " + type + "\n";
+                               "blk.*.ffn_down_shexp", "blk.*.ffn_up_exps", "blk.*.ffn_gate_exps", "blk.*.ffn_down_exps" }) {
+        const std::string n = name;
+        const char * mixed = n == "blk.*.ffn_down_exps" ? "Q5_K" : n == "token_embd" || n.find("_exps") != std::string::npos ? "Q4_K" : "Q6_K";
+        text += n + ".weight " + (type ? type : mixed) + "\n";
+    }
     return true;
 }
 
@@ -208,7 +212,7 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (out_path.empty() || preset.empty() == rules_path.empty()) {
-        fprintf(stderr, "usage: ocr-quantize <in.gguf> <out.gguf> --preset q8|q6|q5|q4 | --rules <file> [--threads n]\n");
+        fprintf(stderr, "usage: ocr-quantize <in.gguf> <out.gguf> --preset q8|q6|q5|q4m|q4 | --rules <file> [--threads n]\n");
         return 2;
     }
 
