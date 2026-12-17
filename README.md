@@ -79,18 +79,21 @@ page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-
 build/ocr-quantize unlimited-ocr-bf16.gguf unlimited-ocr-q4m.gguf --preset q4m
 ```
 
-| Preset | File | Speed, DGX Spark | Speed, M3 Max | Loss per token | |
-|---|---|---|---|---|---|
-| bf16 | 5.9 GB | 1 | 1 | 0 | the released weights |
-| `q8` | 3.1 GB | 1.4 to 1.5x | 1.2 to 1.3x | 0.09 to 0.25 | closest to bf16 |
-| `q6` | 2.5 GB | 1.6 to 1.7x | 1.2 to 1.3x | 0.5 to 1.5 | between `q8` and `q4m` |
-| **`q4m`** | 1.9 GB | 1.7 to 1.8x | 1.2 to 1.3x | 1.3 to 4.1 | mixed types, the recommended small file |
-| `q5` | 2.1 GB | 1.7 to 1.8x | 1.3 to 1.4x | 1.8 to 5.1 | `q4m` is smaller and loses less |
-| `q4` | 1.7 GB | 1.8 to 2.1x | 1.3 to 1.5x | 6.4 to 17 | smallest, only for Unlimited-OCR-2 |
+| Preset | File | Speed, DGX Spark | Speed, RTX 4000 | Speed, M3 Max | Loss per token | |
+|---|---|---|---|---|---|---|
+| bf16 | 5.9 GB | 1 | 1 | 1 | 0 | the released weights |
+| `q8` | 3.1 GB | 1.4 to 1.5x | 1.3x | 1.2 to 1.3x | 0.09 to 0.25 | closest to bf16 |
+| `q6` | 2.5 GB | 1.6 to 1.7x | 1.4x | 1.2 to 1.3x | 0.5 to 1.5 | between `q8` and `q4m` |
+| **`q4m`** | 1.9 GB | 1.7 to 1.8x | 1.4 to 1.5x | 1.2 to 1.3x | 1.3 to 4.1 | mixed types, the recommended small file |
+| `q5` | 2.1 GB | 1.7 to 1.8x | 1.4x | 1.3 to 1.4x | 1.8 to 5.1 | `q4m` is smaller and loses less |
+| `q4` | 1.7 GB | 1.8 to 2.1x | 1.5 to 1.6x | 1.3 to 1.5x | 6.4 to 17 | smallest, only for Unlimited-OCR-2 |
 
 The ranges run over the four models. Speed: against bf16 on the same machine, two pages with `--serve`, timed from
 outside. Loss: mean KL divergence from bf16 x 1000, on 34 pages (and 3 documents for the Unlimited-OCR models). On the
 M3 Max `q6` is about as fast as `q8`.
+
+GPU memory for one page on the RTX 4000 (SFF Ada, 20 GB): about 4 GiB with `q4m` instead of 7.5 with bf16;
+Unlimited-OCR-2 7.3 instead of 11.
 
 ### Which file for what
 
