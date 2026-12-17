@@ -149,6 +149,22 @@ Q4_K_M, which spreads its types differently.
 Every file holds the rules it was made with (`ocr_engine.quantize.rules`). `--rules <file>` takes your own, one
 `<tensor> <type>` a line, for example `blk.*.attn_v.weight Q8_0`; the first match decides, and every matrix needs a rule.
 
+### Compared with llama.cpp
+
+`q4m` in this engine against `Q4_K_M` in llama.cpp v1.2.0 on the DGX Spark. The two files are about the same size (1.93 and 1.95 GB).
+
+| | Seconds a page, engine | llama.cpp | GPU memory, engine | llama.cpp | Loss per token, `q4m` | `Q4_K_M` |
+|---|---|---|---|---|---|---|
+| Unlimited-OCR | 4.1 to 6.4 | 5.1 to 7.8 | 3.6 GiB | 5.1 GiB | 3.2 | 10.9 |
+| DeepSeek-OCR | 3.2 to 4.3 | 3.8 to 5.5 | 3.8 GiB | 4.5 GiB | 1.9 | 6.8 |
+| DeepSeek-OCR-2 | 3.4 to 5.4 | 3.9 to 6.2 | 4.0 GiB | 5.8 GiB | 4.1 | 11.6 |
+
+- Time: three pages, `ocr --serve` against a running `llama-server`, the same number of generated tokens, timed from outside,
+  median of 6 runs. llama.cpp takes 12 to 27 % longer, with the same `Q4_K_M` file in both 15 to 30 %, with bf16 8 to 23 %.
+- Memory: `llama-server` ran with `-c 8192` and reserves that cache at the start; the engine's cache grows with the page.
+- Loss: as in the table above, both files run in this engine. `Q4_K_M` was made without an importance matrix.
+- llama.cpp v1.2.0 runs Unlimited-OCR with full attention, not with the model's sliding window.
+
 ## Tests
 
 ```sh
