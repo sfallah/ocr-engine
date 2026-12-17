@@ -109,6 +109,7 @@ bool gguf_file::open(const std::string & path, std::string & err) {
         in.name = std::string(c.str());
         const uint32_t nd = c.rd<uint32_t>();
         for (uint32_t d = 0; d < nd && c.ok; d++) in.t.dims.push_back(c.rd<uint64_t>());
+        while (in.t.dims.size() > 1 && in.t.dims.back() == 1) in.t.dims.pop_back();   // llama.cpp v1.2.0 writes every tensor with four
         in.t.type = c.rd<uint32_t>();
         in.t.offset = c.rd<uint64_t>();
         infos.push_back(std::move(in));

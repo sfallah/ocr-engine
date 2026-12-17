@@ -66,7 +66,7 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
     f.get_int("clip.vision.sam.embedding_length", c);
     f.get_int("clip.vision.window_size", win);
     const gguf_tensor * pos = f.tensor("v.sam.pos_embd.weight"), * lin1_b = f.tensor("v.sam.blk.0.mlp.lin1.bias");
-    const uint64_t side = pos && pos->dims.size() == 4 ? pos->dims[1] : 0, c_ffn = lin1_b ? lin1_b->count() : 0;
+    const uint64_t side = pos && pos->dims.size() == 3 ? pos->dims[1] : 0, c_ffn = lin1_b ? lin1_b->count() : 0;
     if (!f.get_f32("clip.vision.attention.layer_norm_epsilon", s.eps) || heads <= 0 || n_blocks <= 0 || c != heads * 64
         || win < 5 || (uint64_t) win > side || side > 64 || !c_ffn || c_ffn % 64) {
         err = "SAM: unsupported geometry (heads of 64, a grid of at most 64 x 64, windows of at least 5 x 5, widths in multiples of 64)";
@@ -93,7 +93,7 @@ bool enc_sam_init(enc_sam & s, gpu * g, const gguf_file & f, gbuf file, const st
     stored.side = (uint32_t) side;
     stored.pos_h.resize(n_blocks);
     stored.pos_w.resize(n_blocks);
-    if (!vec("v.sam.patch_embd.bias", w, s.patch_b) || !bind(f, file, "v.sam.pos_embd.weight", { w, side, side, 1 }, false, stored.pos, err)
+    if (!vec("v.sam.patch_embd.bias", w, s.patch_b) || !bind(f, file, "v.sam.pos_embd.weight", { w, side, side }, false, stored.pos, err)
         || !vec("v.sam.neck.1.weight", s.neck0.c_out, s.neck_ln1_w) || !vec("v.sam.neck.1.bias", s.neck0.c_out, s.neck_ln1_b)
         || !vec("v.sam.neck.3.weight", s.neck2.c_out, s.neck_ln2_w) || !vec("v.sam.neck.3.bias", s.neck2.c_out, s.neck_ln2_b)) return false;
     s.blocks.resize(n_blocks);

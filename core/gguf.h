@@ -19,7 +19,7 @@ struct gguf_tensor {
     const uint8_t * data = nullptr;
     uint64_t        offset = 0;      // from the start of the file
     uint32_t        type = 0;
-    std::vector<uint64_t> dims;      // dims[0] is the fastest axis
+    std::vector<uint64_t> dims;      // dims[0] is the fastest axis; no trailing 1
 
     uint64_t count() const { uint64_t n = 1; for (auto d : dims) n *= d; return n; }
 };

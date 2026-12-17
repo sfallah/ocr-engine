@@ -44,14 +44,15 @@ int main(int argc, char ** argv) {
     gguf_file bad;
     CHECK(!bad.open(dir + "no-such-file.gguf", err));
 
-    // a file with one f32 tensor of 1024 values: whole, cut off, and with an alignment of 0
-    const auto made = [](uint32_t align, size_t data_bytes, std::string & err) {
+    // a file with one f32 tensor of 1024 values: whole, cut off, with an alignment of 0, and with other dimensions
+    std::vector<uint64_t> read;
+    const auto made = [&read](uint32_t align, size_t data_bytes, std::string & err, const std::vector<uint64_t> & dims = { 1024 }) {
         std::string b = "GGUF";
         const auto put = [&](auto v) { b.append((const char *) &v, sizeof v); };
         const auto put_str = [&](const std::string & s) { put((uint64_t) s.size()); b += s; };
         put((uint32_t) 3); put((uint64_t) 1); put((uint64_t) 1);
         put_str("general.alignment"); put((uint32_t) GGUF_U32); put(align);
-        put_str("t"); put((uint32_t) 1); put((uint64_t) 1024); put((uint32_t) TENSOR_F32); put((uint64_t) 0);
+        put_str("t"); put((uint32_t) dims.size()); for (uint64_t d : dims) put(d); put((uint32_t) TENSOR_F32); put((uint64_t) 0);
         b.resize((b.size() + 31) / 32 * 32 + data_bytes);
         const std::string path = "/tmp/ocr-engine-test-gguf.gguf";
         FILE * f = fopen(path.c_str(), "wb");
@@ -59,11 +60,17 @@ int main(int argc, char ** argv) {
         fclose(f);
         gguf_file g;
         const bool ok = g.open(path, err);
+        read = ok ? g.tensor("t")->dims : std::vector<uint64_t>();
         remove(path.c_str());
         return ok;
     };
     CHECK(made(32, 4096, err));
     CHECK(!made(32, 4000, err) && err.find("outside the file") != std::string::npos);
     CHECK(!made(0, 4096, err));
+    using dims = std::vector<uint64_t>;
+    CHECK(made(32, 4096, err, { 64, 16, 1, 1 }) && read == (dims{ 64, 16 }));   // as llama.cpp v1.2.0 writes a matrix
+    CHECK(made(32, 4096, err, { 64, 1, 16, 1 }) && read == (dims{ 64, 1, 16 }));
+    CHECK(made(32, 4096, err, { 1024, 1, 1, 1 }) && read == (dims{ 1024 }));
+    CHECK(made(32, 4, err, { 1, 1, 1, 1 }) && read == (dims{ 1 }));
     return test_result("gguf");
 }
