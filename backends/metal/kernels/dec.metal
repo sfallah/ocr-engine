@@ -33,11 +33,11 @@ static inline ulong row_bytes(uint T, uint n) {
     }
 }
 
-// weights of a group that share a scale and an offset
-static inline uint group_of(uint T) { return T == Q6_K ? 16 : 32; }
+// weights of a group: they share a scale and an offset, but in Q6_K each half has its own scale and no offset
+constant uint GROUP = 32;
 
 struct group {
-    float scale, offset;
+    float scale, offset;             // Q6_K: the scales of the halves
     device const uchar * lo, * hi;   // the low bits of its weights (bf16: the weights), and the high ones
     uint lo_shift, hi_shift;
 };
@@ -60,7 +60,8 @@ static inline group group_at(uint T, device const uchar * row, uint i) {
         }
         case Q6_K: {
             device const uchar * b = row + i / 256 * 210;
-            return { f16_at(b + 208) * ((device const char *) b)[192 + j / 16], 0, b + j / 128 * 64 + (j & 48), b + 128 + j / 128 * 32 + (j & 16), (j & 64) / 16, j % 128 / 32 * 2 };
+            const float2 s = f16_at(b + 208) * float2(*(device const packed_char2 *) (b + 192 + j / 32 * 2));
+            return { s.x, s.y, b + j / 128 * 64 + (j & 32), b + 128 + j / 128 * 32, (j & 64) / 16, j % 128 / 32 * 2 };
         }
         case Q4_K: case Q5_K: {
             device const uchar * b = row + i / 256 * (T == Q4_K ? 144 : 176);
@@ -85,7 +86,7 @@ static inline float4 weights(uint T, group g, uint l) {
         }
         case Q6_K: {
             const uint v = (u32_at(g.lo + l) >> g.lo_shift & 0x0f0f0f0f) | (u32_at(g.hi + l) >> g.hi_shift & 0x03030303) << 4;
-            return (float4(as_type<uchar4>(v)) - 32.0f) * g.scale;
+            return (float4(as_type<uchar4>(v)) - 32.0f) * (l & 16 ? g.offset : g.scale);
         }
         case Q5_0: case Q5_1: {
             const uint4 h = uint4(u32_at(g.hi)) >> (uint4(0, 1, 2, 3) + l) & 1;
@@ -104,8 +105,8 @@ static inline float chain(uint T, device const float * x, device const uchar * r
     group g = {};
     for (uint b = 0; b < n; b += 8) {
         const uint i = at + b;
-        if (b == 0 || i % group_of(T) == 0) g = group_at(T, row, i);
-        for (uint j = 0; j < 8; j += 4) p = chain4(*(device const packed_float4 *) (x + b + j), weights(T, g, i % group_of(T) + j), p);
+        if (b == 0 || i % GROUP == 0) g = group_at(T, row, i);
+        for (uint j = 0; j < 8; j += 4) p = chain4(*(device const packed_float4 *) (x + b + j), weights(T, g, i % GROUP + j), p);
     }
     return p;
 }
@@ -133,7 +134,7 @@ kernel void embed(constant EmbedArgs & a [[buffer(0)]], device const uint2 * SLO
     switch (s.x) {
         case 0: {
             device const uchar * row = TOK + s.y * row_bytes(T0, a.c4 * 4);
-            v = weights(T0, group_at(T0, row, gid.x * 4), gid.x * 4 % group_of(T0));
+            v = weights(T0, group_at(T0, row, gid.x * 4), gid.x * 4 % GROUP);
             break;
         }
         case 1: v = GLOBAL[at]; break;
@@ -243,10 +244,8 @@ kernel void unpack(constant UnpackArgs & a [[buffer(0)]], device const uchar * W
     if (a.routed && CNT[e] == 0) return;
     device const uchar * row = W + ((ulong) e * a.n_out + a.row0 + gid.y) * row_bytes(T0, a.n_in);
     device float4 * out = F + ((ulong) gid.z * grid.y + gid.y) * (a.n_in / 4) + gid.x * 8;
-    for (uint r = 0; r < 32; r += group_of(T0)) {
-        const group g = group_at(T0, row, gid.x * 32 + r);
-        for (uint j = 0; j < group_of(T0); j += 4) out[(r + j) / 4] = weights(T0, g, j);
-    }
+    const group g = group_at(T0, row, gid.x * GROUP);
+    for (uint j = 0; j < GROUP; j += 4) out[j / 4] = weights(T0, g, j);
 }
 
 struct SvArgs { uint n_in; uint n_out; uint res; };
@@ -701,12 +700,12 @@ static inline void chain2(uint TU, uint TG, device const float * x, device const
     group gu = {}, gg = {};
     for (uint b = 0; b < n; b += 8) {
         const uint i = at + b;
-        if (b == 0 || i % group_of(TU) == 0) gu = group_at(TU, wu, i);
-        if (b == 0 || i % group_of(TG) == 0) gg = group_at(TG, wg, i);
+        if (b == 0 || i % GROUP == 0) gu = group_at(TU, wu, i);
+        if (b == 0 || i % GROUP == 0) gg = group_at(TG, wg, i);
         for (uint j = 0; j < 8; j += 4) {
             const float4 v = *(device const packed_float4 *) (x + b + j);
-            pu = chain4(v, weights(TU, gu, i % group_of(TU) + j), pu);
-            pg = chain4(v, weights(TG, gg, i % group_of(TG) + j), pg);
+            pu = chain4(v, weights(TU, gu, i % GROUP + j), pu);
+            pg = chain4(v, weights(TG, gg, i % GROUP + j), pg);
         }
     }
 }
