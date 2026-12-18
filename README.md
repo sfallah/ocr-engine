@@ -4,8 +4,8 @@ An inference engine for DeepSeek-OCR, DeepSeek-OCR-2, Unlimited-OCR and Unlimite
 CUDA.
 
 The output matches the Hugging Face reference token for token, and it does not depend on the batch size or the load.
-The engine reads the GGUF files that llama.cpp makes for these models. Unlimited-OCR-2 has no llama.cpp support; its
-files come from the engine's own converter.
+The engine has its own converter, and it also reads the GGUF files that llama.cpp makes for these models (llama.cpp has
+no support for Unlimited-OCR-2).
 
 Work in progress.
 
@@ -23,14 +23,12 @@ cmake --build build -j
 
 ## Models
 
-You need two bf16 GGUF files per model: the language model and the vision projector (mmproj). Convert them from the
-Hugging Face checkpoints with llama.cpp's `convert_hf_to_gguf.py`; the mmproj needs `--mmproj`.
-
-Unlimited-OCR and Unlimited-OCR-2 can also be converted with `tools/convert_hf_to_gguf.py` (numpy and the `gguf`
-package, pinned in `tools/convert_requirements.txt`; no torch). It writes both files:
+You need two bf16 GGUF files per model: the language model and the vision projector (mmproj).
+`tools/convert_hf_to_gguf.py` makes both from the Hugging Face checkpoint of any of the four models (numpy and the
+`gguf` package, pinned in `tools/convert_requirements.txt`; no torch):
 
 ```sh
-python tools/convert_hf_to_gguf.py path/to/Unlimited-OCR-2 --outdir models/
+python tools/convert_hf_to_gguf.py path/to/DeepSeek-OCR --outdir models/
 ```
 
 The language model can also have quantized weights (Q8_0, Q6_K, Q5_K, Q4_K); the mmproj stays bf16. See

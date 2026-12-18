@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Convert baidu/Unlimited-OCR or baidu/Unlimited-OCR-2 (HF safetensors) to the engine's two GGUF files.
+"""Convert DeepSeek-OCR(-2) or Unlimited-OCR(-2) (HF safetensors) to the engine's two GGUF files.
 
     convert_hf_to_gguf.py MODEL_DIR --outdir DIR
 
-Writes <name>-bf16.gguf (language model) and mmproj-<name>-bf16.gguf (vision), name unlimited-ocr or unlimited-ocr-2.
+Writes <name>-bf16.gguf (language model) and mmproj-<name>-bf16.gguf (vision), name deepseek-ocr, deepseek-ocr-2,
+unlimited-ocr or unlimited-ocr-2.
 numpy and the gguf package only (tools/convert_requirements.txt), no torch. BF16 weights are copied as stored, F32
 ones are the bf16 value widened (exact). Every value written comes from config.json without a fallback; the ones
 the checkpoint does not carry are the constants below, each with the reference line it comes from. A tensor
 without a rule is an error.
 
-The v1 output is meant to equal llama.cpp's files of the same model (tools/compare_gguf.py lists the differences
-that are allowed). Unlimited-OCR-2 gets general.architecture = "unlimited-ocr-2" and the attention.dash.* and
-rope.page2d.* keys (plan section 7.1).
+The output is meant to equal llama.cpp's files of the same model (tools/compare_gguf.py lists the differences that
+are allowed). llama.cpp has no Unlimited-OCR-2: it gets general.architecture = "unlimited-ocr-2" and the
+attention.dash.* and rope.page2d.* keys.
 """
 import argparse
 import hashlib
@@ -25,19 +26,26 @@ import numpy as np
 import gguf
 
 # ---------------------------------------------------------------- constants not in the checkpoint
-# vision, both models (files of the HF repo at the commit converted)
+# vision (files of the HF repo at the commit converted)
 SAM_EPS = 1e-6           # deepencoder.py:1035 norm_layer=partial(LayerNorm, eps=1e-6)
 SAM_WINDOW = 14          # deepencoder.py:1041 window_size=14
 IMAGE_MEAN = IMAGE_STD = [0.5, 0.5, 0.5]   # modeling_unlimitedocr.py:544 BasicImageTransform(mean=0.5, std=0.5)
-MIN_TILES = 2            # modeling_unlimitedocr.py:229 dynamic_preprocess(min_num=2)
-MAX_TILES = {1: 32, 2: 16}   # v1: llama.cpp's UnlimitedOCRVisionModel.preproc_max_tiles (reference max_crops=32);
-                             # v2: modeling_unlimitedocr.py:1043 infer(max_crops=16), :229 max_num=16
+MIN_TILES = 2            # modeling_unlimitedocr.py:229 dynamic_preprocess(min_num=2), the same in the DeepSeek models
+MAX_TILES = {
+    "deepseek-ocr": 9,       # modeling_deepseekocr.py:172 dynamic_preprocess(max_num=9)
+    "deepseek-ocr-2": 6,     # modeling_deepseekocr2.py:173 dynamic_preprocess(max_num=6)
+    "unlimited-ocr": 32,     # llama.cpp's UnlimitedOCRVisionModel.preproc_max_tiles (reference max_crops=32)
+    "unlimited-ocr-2": 16,   # modeling_unlimitedocr.py:1043 infer(max_crops=16), :229 max_num=16
+}
 PROJ_SCALE_FACTOR = 1    # llama.cpp writes (224 // 14) // sqrt(256); the engine does not read it
+# DeepSeek-OCR-2's second encoder, deepencoderv2.py:468 build_qwen2_decoder_as_encoder(); config.json has its width only
+QWEN = {"layers": 24, "heads": 14, "kv_heads": 2, "ffn": 4864}
+SAM_PATCH = 16           # deepencoderv2.py:987 vit_patch_size
 # language model
-V1_RMS_EPS = 1e-6        # v1 config.json has no rms_norm_eps; configuration_deepseek_v2.py default
+RMS_EPS = 1e-6           # configuration_deepseek_v2.py default; only Unlimited-OCR-2 has rms_norm_eps in config.json
 DASH_TOP_M = 16          # modeling_unlimitedocr.py:1043 infer(dash_topm=16)
 PRE_TOKENIZER = "deepseek-v3"
-# sha256 (first 16 hex) of the tokenizer.json sections the token list was checked with; both models share them
+# sha256 (first 16 hex) of the tokenizer.json sections the token list was checked with; all models share them
 TOKENIZER_SECTIONS = {"normalizer": "a044f671002c0869", "pre_tokenizer": "eb5c348de6004a90",
                       "decoder": "7683cdde49e9c127", "post_processor": "85de93df3c24e081"}
 ADD_SEP = False          # what llama.cpp's SpecialVocab reads from the TemplateProcessing pair (BOS between A and B)
@@ -67,6 +75,7 @@ LM_RULES_V2 = [
 ]
 SAM = r"model\.sam_model\."
 CLIP = r"model\.vision_model\."
+QWEN2 = r"model\.qwen2_model\."
 VISION_RULES = [
     (SAM + r"blocks\.(\d+)\.attn\.proj\.(weight|bias)", "v.sam.blk.{0}.attn.out.{1}", "auto", None),
     (SAM + r"blocks\.(\d+)\.attn\.qkv\.(weight|bias)", "v.sam.blk.{0}.attn.qkv.{1}", "auto", None),
@@ -87,6 +96,13 @@ VISION_RULES = [
     (CLIP + r"transformer\.layers\.(\d+)\.mlp\.fc2\.(weight|bias)", "v.blk.{0}.ffn_down.{1}", "auto", None),
     (CLIP + r"transformer\.layers\.(\d+)\.self_attn\.out_proj\.(weight|bias)", "v.blk.{0}.attn_out.{1}", "auto", None),
     (CLIP + r"transformer\.layers\.(\d+)\.self_attn\.qkv_proj\.(weight|bias)", "v.blk.{0}.attn_qkv.{1}", "auto", None),
+    (QWEN2 + r"model\.model\.layers\.(\d+)\.input_layernorm\.weight", "v.blk.{0}.ln1.weight", F32, None),
+    (QWEN2 + r"model\.model\.layers\.(\d+)\.post_attention_layernorm\.weight", "v.blk.{0}.ln2.weight", F32, None),
+    (QWEN2 + r"model\.model\.layers\.(\d+)\.self_attn\.([qkv])_proj\.(weight|bias)", "v.blk.{0}.attn_{1}.{2}", "auto", None),
+    (QWEN2 + r"model\.model\.layers\.(\d+)\.self_attn\.o_proj\.weight", "v.blk.{0}.attn_out.weight", BF16, None),
+    (QWEN2 + r"model\.model\.layers\.(\d+)\.mlp\.(gate|up|down)_proj\.weight", "v.blk.{0}.ffn_{1}.weight", BF16, None),
+    (QWEN2 + r"model\.model\.norm\.weight", "v.post_ln.weight", F32, None),
+    (QWEN2 + r"query_(768|1024)\.weight", "v.resample_query_{0}.weight", BF16, None),
     (r"model\.projector\.layers\.(weight|bias)", "mm.model.fc.{0}", "auto", None),
     (r"model\.image_newline", "v.image_newline", F32, None),
     (r"model\.view_seperator", "v.view_seperator", F32, "unsq0"),
@@ -267,14 +283,15 @@ def tokenizer_keys(model_dir, vocab_size):
 def check_lm(c):
     expect(need(c, "use_mla") is False, "use_mla")
     expect(need(c, "q_lora_rank") is None and need(c, "kv_lora_rank") is None, "q/kv lora ranks")
-    expect(need(c, "v_head_dim") * need(c, "num_attention_heads") == need(c, "hidden_size"), "v_head_dim x heads")
+    # without MLA the head dimension is hidden_size / heads (modeling_deepseekv2.py:1237); the DeepSeek configs have 0
+    expect(need(c, "v_head_dim") * need(c, "num_attention_heads") in (0, need(c, "hidden_size")), "v_head_dim x heads")
     expect(need(c, "num_key_value_heads") == c["num_attention_heads"], "grouped heads")
     expect(need(c, "topk_method") == "greedy" and need(c, "n_group") == 1 and need(c, "topk_group") == 1,
            "expert routing other than greedy top-k")
     expect(need(c, "lm_head") is True, "no lm_head")
     for key, want in (("scoring_func", "softmax"), ("norm_topk_prob", False), ("routed_scaling_factor", 1.0),
                       ("tie_word_embeddings", False), ("moe_layer_freq", 1)):
-        if key in c:     # v1's config does not have them; the code defaults are these values
+        if key in c:     # only Unlimited-OCR-2's config has them; the code defaults are these values
             expect(c[key] == want, f"{key} = {c[key]!r}")
 
 
@@ -342,10 +359,15 @@ def main():
     args = ap.parse_args()
     d = args.model_dir
     c = json.loads((d / "config.json").read_text())
-    expect(need(c, "architectures") == ["UnlimitedOCRForCausalLM"], "architectures")
-    version = 2 if "sparse_attention_config" in c else 1
-    stem = "unlimited-ocr-2" if version == 2 else "unlimited-ocr"
-    arch = "unlimited-ocr-2" if version == 2 else "deepseek2-ocr"
+    stem = {"DeepseekOCRForCausalLM": "deepseek-ocr", "DeepseekOCR2ForCausalLM": "deepseek-ocr-2",
+            "UnlimitedOCRForCausalLM": "unlimited-ocr"}.get(" ".join(need(c, "architectures")))
+    expect(stem is not None, "architectures")
+    dash = "sparse_attention_config" in c
+    if dash:
+        expect(stem == "unlimited-ocr", "sparse attention")
+        stem = "unlimited-ocr-2"
+    qwen = stem == "deepseek-ocr-2"
+    arch = "unlimited-ocr-2" if dash else "deepseek2-ocr"
     name = d.resolve().name.replace("-", " ")
     check_lm(c)
     vocab_size = need(c, "vocab_size")
@@ -353,7 +375,8 @@ def main():
 
     st = Safetensors(d)
     lm_names = [n for n in st.names() if not n.startswith(("model.sam_model.", "model.vision_model.",
-                                                          "model.projector.", "model.image_newline",
+                                                          "model.qwen2_model.", "model.projector.",
+                                                          "model.image_newline",
                                                           "model.view_seperator"))]
     vis_names = [n for n in st.names() if n not in lm_names]
 
@@ -367,7 +390,7 @@ def main():
         def names(self):
             return self.keep
 
-    lm_t = plan_tensors(View(lm_names), LM_RULES + (LM_RULES_V2 if version == 2 else []))
+    lm_t = plan_tensors(View(lm_names), LM_RULES + (LM_RULES_V2 if dash else []))
     vis_t = plan_tensors(View(vis_names), VISION_RULES)
 
     # language model keys
@@ -382,7 +405,7 @@ def main():
         f"{a}.feed_forward_length": ("uint32", need(c, "intermediate_size")),
         f"{a}.attention.head_count": ("uint32", need(c, "num_attention_heads")),
         f"{a}.attention.head_count_kv": ("uint32", need(c, "num_key_value_heads")),
-        f"{a}.attention.layer_norm_rms_epsilon": ("float32", need(c, "rms_norm_eps") if version == 2 else V1_RMS_EPS),
+        f"{a}.attention.layer_norm_rms_epsilon": ("float32", need(c, "rms_norm_eps") if dash else RMS_EPS),
         f"{a}.expert_used_count": ("uint32", need(c, "num_experts_per_tok")),
         f"{a}.expert_group_count": ("uint32", need(c, "n_group")),
         f"{a}.expert_group_used_count": ("uint32", need(c, "topk_group")),
@@ -400,9 +423,9 @@ def main():
         "tokenizer.ggml.add_bos_token": ("bool", sv["add_bos"]), "tokenizer.ggml.add_sep_token": ("bool", ADD_SEP),
         "tokenizer.ggml.add_eos_token": ("bool", sv["add_eos"]),
     }
-    if version == 1:
+    if stem == "unlimited-ocr":
         kv[f"{a}.attention.sliding_window"] = ("uint32", need(c, "sliding_window_size"))
-    else:
+    if dash:
         sp = c["sparse_attention_config"]
         check_v2(c, sp, ids)
         head_dim = c["hidden_size"] // c["num_attention_heads"]
@@ -437,8 +460,18 @@ def main():
 
     # vision keys
     vc = need(c, "vision_config")
-    clip = need(need(vc, "width"), "clip-l-14-224", "vision_config.width")
-    sam = need(vc["width"], "sam_vit_b", "vision_config.width")
+    sam = need(need(vc, "width"), "sam_vit_b", "vision_config.width")
+    if qwen:
+        dim = need(need(vc["width"], "qwen2-0-5b", "vision_config.width"), "dim")
+        enc = {"image_size": need(vc, "image_size"), "patch_size": SAM_PATCH, "width": dim,
+               "layers": QWEN["layers"], "heads": QWEN["heads"]}
+        kv_dim = dim // QWEN["heads"] * QWEN["kv_heads"]
+        expect(sum(n.endswith(".attn_k.weight") for n in vis_t) == QWEN["layers"], "layers of the second encoder")
+        expect(vis_t["v.blk.0.attn_k.weight"][0] == (kv_dim, dim), "heads of the second encoder")
+        expect(vis_t["v.blk.0.ffn_up.weight"][0] == (QWEN["ffn"], dim), "feed-forward width of the second encoder")
+        expect(vis_t["v.sam.patch_embd.weight"][0][-1] == SAM_PATCH, "patch size")
+    else:
+        enc = need(vc["width"], "clip-l-14-224", "vision_config.width")
     proj = need(c, "projector_config")
     expect(need(proj, "projector_type") == "linear", "projector type")
     vkv = {
@@ -446,14 +479,14 @@ def main():
         "general.file_type": ("uint32", int(gguf.LlamaFileType.MOSTLY_BF16)),
         "general.quantization_version": ("uint32", gguf.GGML_QUANT_VERSION),
         "clip.has_vision_encoder": ("bool", True),
-        "clip.projector_type": ("string", "deepseekocr"),
+        "clip.projector_type": ("string", "deepseekocr2" if qwen else "deepseekocr"),
         "clip.vision.projection_dim": ("uint32", need(proj, "n_embed", "projector_config")),
-        "clip.vision.image_size": ("uint32", need(clip, "image_size")),
-        "clip.vision.patch_size": ("uint32", need(clip, "patch_size")),
-        "clip.vision.embedding_length": ("uint32", need(clip, "width")),
+        "clip.vision.image_size": ("uint32", need(enc, "image_size")),
+        "clip.vision.patch_size": ("uint32", need(enc, "patch_size")),
+        "clip.vision.embedding_length": ("uint32", need(enc, "width")),
         "clip.vision.feed_forward_length": ("uint32", int(vis_t["v.blk.0.ffn_up.weight"][0][0])),
-        "clip.vision.block_count": ("uint32", need(clip, "layers")),
-        "clip.vision.attention.head_count": ("uint32", need(clip, "heads")),
+        "clip.vision.block_count": ("uint32", need(enc, "layers")),
+        "clip.vision.attention.head_count": ("uint32", need(enc, "heads")),
         "clip.vision.image_mean": ("f32_array", IMAGE_MEAN),
         "clip.vision.image_std": ("f32_array", IMAGE_STD),
         "clip.vision.attention.layer_norm_epsilon": ("float32", SAM_EPS),
@@ -461,11 +494,14 @@ def main():
         "clip.vision.projector.scale_factor": ("uint32", PROJ_SCALE_FACTOR),
         "clip.vision.window_size": ("uint32", SAM_WINDOW),
         "clip.vision.preproc_min_tiles": ("uint32", MIN_TILES),
-        "clip.vision.preproc_max_tiles": ("uint32", MAX_TILES[version]),
+        "clip.vision.preproc_max_tiles": ("uint32", MAX_TILES[stem]),
         "clip.vision.sam.block_count": ("uint32", need(sam, "layers")),
         "clip.vision.sam.embedding_length": ("uint32", need(sam, "width")),
         "clip.vision.sam.head_count": ("uint32", need(sam, "heads")),
     }
+    if qwen:
+        del vkv["clip.vision.projector.scale_factor"]   # llama.cpp leaves it out here; the engine does not read it
+        vkv["clip.vision.attention.head_count_kv"] = ("uint32", QWEN["kv_heads"])
     args.outdir.mkdir(parents=True, exist_ok=True)
     lm_path, vis_path = args.outdir / f"{stem}-bf16.gguf", args.outdir / f"mmproj-{stem}-bf16.gguf"
     write(lm_path, arch, kv, lm_t)
