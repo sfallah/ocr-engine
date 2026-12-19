@@ -77,7 +77,10 @@ class Gguf:
         return default if f is None else f.contents()
 
     def shape(self, name):
-        return tuple(int(d) for d in reversed(self.t[name].shape))
+        dims = [int(d) for d in self.t[name].shape]
+        while len(dims) > 1 and dims[-1] == 1:   # llama.cpp v1.2.0 writes every tensor with four
+            dims.pop()
+        return tuple(reversed(dims))
 
     def __call__(self, name, idx=None):
         """idx selects along the first numpy axis (embedding rows, one expert of a stacked tensor) before widening."""
@@ -243,7 +246,7 @@ def resize_bicubic_aa(x, size):
 def sam_pos_table(V, grid):
     """SAM absolute position table for a grid x grid token grid -> [grid, grid, 768].
     Stored for 64x64 (get_abs_pos_sam); any other grid is the bicubic antialias resize of the whole table."""
-    pos = V('v.sam.pos_embd.weight')[0]
+    pos = V('v.sam.pos_embd.weight')
     return pos if pos.shape[0] == grid else resize_bicubic_aa(pos, grid)
 
 

@@ -100,10 +100,10 @@ bool enc_qwen_init(enc_qwen & e, gpu * g, const gguf_file & f, gbuf file, const 
         std::vector<float> q(tab->count());
         const uint8_t * src = f.base() + tab->offset;
         for (size_t i = 0; i < q.size(); i++) q[i] = tab->type == TENSOR_BF16 ? bf16_to_f32(((const uint16_t *) src)[i]) : ((const float *) src)[i];
-        v.queries = gpu_alloc(g, q.size() * 4);
-        gpu_write(g, v.queries, q.data(), q.size() * 4);
         // 8 rows to spare: a chunk is written in whole tiles of 8 rows wherever it starts
         e.bufs.push_back({ v.out = gpu_alloc(g, bytes((size_t) v.max_n * v.n + 8, out)), bytes((size_t) v.max_n * v.n + 8, out) });
+        v.queries = gpu_alloc(g, q.size() * 4);
+        gpu_write(g, v.queries, q.data(), q.size() * 4);
         e.views.push_back(v);
         n_rows = std::max(n_rows, (size_t) v.chunk * 2 * v.n);
         n_out = std::max(n_out, (size_t) v.chunk * v.n);

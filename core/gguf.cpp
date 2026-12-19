@@ -23,7 +23,7 @@ uint64_t tensor_bytes(const gguf_tensor & t) {
         default: break;
     }
     const quant_format f = quant_format_of(t.type);
-    return f.n ? n / f.n * f.bytes : 0;
+    return __builtin_mul_overflow(n / (f.n ? f.n : 1), f.bytes, &b) ? UINT64_MAX : b;   // bytes is 0 too
 }
 
 struct cursor {
@@ -123,7 +123,7 @@ bool gguf_file::open(const std::string & path, std::string & err) {
     data_ = data;
     for (auto & in : infos) {
         const uint32_t block = quant_format_of(in.t.type).n;
-        if (block && (in.t.dims.empty() || in.t.dims[0] % block)) { err = path + ": the rows of tensor " + in.name + " are not whole blocks"; return false; }
+        if (block && (in.t.dims.empty() || in.t.dims[0] == 0 || in.t.dims[0] % block)) { err = path + ": the rows of tensor " + in.name + " are not whole blocks"; return false; }
         const uint64_t bytes = tensor_bytes(in.t);
         if (data > size_ || in.t.offset > size_ - data || bytes > size_ - data - in.t.offset) {
             err = path + ": tensor " + in.name + " lies outside the file";

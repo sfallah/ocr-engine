@@ -62,6 +62,13 @@ def fields(r):
     return out
 
 
+def shape(t):
+    dims = [int(d) for d in t.shape]
+    while len(dims) > 1 and dims[-1] == 1:   # llama.cpp v1.2.0 writes every tensor with four
+        dims.pop()
+    return dims
+
+
 def short(v):
     s = repr(v)
     return s if len(s) < 120 else s[:117] + "..."
@@ -93,8 +100,8 @@ def main():
             bad.append(f"tensor {n}: only in {'A' if n in ta else 'B'}")
             continue
         x, y = ta[n], tb[n]
-        if x.tensor_type != y.tensor_type or list(x.shape) != list(y.shape):
-            bad.append(f"tensor {n}: A {x.tensor_type.name} {list(x.shape)}  B {y.tensor_type.name} {list(y.shape)}")
+        if x.tensor_type != y.tensor_type or shape(x) != shape(y):
+            bad.append(f"tensor {n}: A {x.tensor_type.name} {shape(x)}  B {y.tensor_type.name} {shape(y)}")
             continue
         if hashlib.sha256(np.asarray(x.data).tobytes()).digest() != hashlib.sha256(np.asarray(y.data).tobytes()).digest():
             bad.append(f"tensor {n}: bytes differ")

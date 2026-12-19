@@ -46,13 +46,13 @@ int main(int argc, char ** argv) {
 
     // a file with one f32 tensor of 1024 values: whole, cut off, with an alignment of 0, and with other dimensions
     std::vector<uint64_t> read;
-    const auto made = [&read](uint32_t align, size_t data_bytes, std::string & err, const std::vector<uint64_t> & dims = { 1024 }) {
+    const auto made = [&read](uint32_t align, size_t data_bytes, std::string & err, const std::vector<uint64_t> & dims = { 1024 }, uint32_t type = TENSOR_F32) {
         std::string b = "GGUF";
         const auto put = [&](auto v) { b.append((const char *) &v, sizeof v); };
         const auto put_str = [&](const std::string & s) { put((uint64_t) s.size()); b += s; };
         put((uint32_t) 3); put((uint64_t) 1); put((uint64_t) 1);
         put_str("general.alignment"); put((uint32_t) GGUF_U32); put(align);
-        put_str("t"); put((uint32_t) dims.size()); for (uint64_t d : dims) put(d); put((uint32_t) TENSOR_F32); put((uint64_t) 0);
+        put_str("t"); put((uint32_t) dims.size()); for (uint64_t d : dims) put(d); put(type); put((uint64_t) 0);
         b.resize((b.size() + 31) / 32 * 32 + data_bytes);
         const std::string path = "/tmp/ocr-engine-test-gguf.gguf";
         FILE * f = fopen(path.c_str(), "wb");
@@ -72,5 +72,10 @@ int main(int argc, char ** argv) {
     CHECK(made(32, 4096, err, { 64, 1, 16, 1 }) && read == (dims{ 64, 1, 16 }));
     CHECK(made(32, 4096, err, { 1024, 1, 1, 1 }) && read == (dims{ 1024 }));
     CHECK(made(32, 4, err, { 1, 1, 1, 1 }) && read == (dims{ 1 }));
+    // sizes past 64 bits, rows of no width or of half a block
+    CHECK(made(32, 1088, err, { 1024 }, TENSOR_Q8_0));
+    CHECK(!made(32, 4096, err, { 1ull << 59, 16 }, TENSOR_Q8_0) && err.find("outside the file") != std::string::npos);
+    CHECK(!made(32, 4096, err, { 1ull << 62, 4 }));
+    CHECK(!made(32, 4096, err, { 0, 4 }, TENSOR_Q8_0) && !made(32, 4096, err, { 48 }, TENSOR_Q8_0));
     return test_result("gguf");
 }

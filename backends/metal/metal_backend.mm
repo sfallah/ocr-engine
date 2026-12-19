@@ -40,19 +40,22 @@ static gbuf add_buffer(gpu * g, id<MTLBuffer> b) {
     return { (uint32_t) g->bufs.size() - 1, 0 };
 }
 
+int gpu_fail_in = 0;
+
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
+    if (gpu_fail_in && --gpu_fail_in <= 0) return {};
     id<MTLBuffer> b = [g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared];
     return b ? add_buffer(g, b) : gbuf{};
 }
 
 gbuf gpu_alloc(gpu * g, size_t bytes) {
     const gbuf b = gpu_try_alloc(g, bytes);
-    if (!b.id) { NSLog(@"not enough memory for a buffer of %zu bytes", bytes); abort(); }
+    if (!b.id) throw gpu_error("not enough GPU memory for a buffer of " + std::to_string(bytes) + " bytes");
     return b;
 }
 
 void gpu_free(gpu * g, gbuf b) {
-    if (b.id == 0) return;
+    if (b.id == 0 || !g->bufs[b.id]) return;
     gpu_sync(g);
     g->bufs[b.id] = nil;
     g->free_ids.push_back(b.id);
@@ -73,13 +76,11 @@ void gpu_sync(gpu * g) {
     [g->enc endEncoding];
     [g->cb commit];
     [g->cb waitUntilCompleted];
-    if (g->cb.status == MTLCommandBufferStatusError) {
-        NSLog(@"Metal command buffer failed: %@", g->cb.error);
-        abort();
-    }
-    g->last_ms = (g->cb.GPUEndTime - g->cb.GPUStartTime) * 1e3;
+    id<MTLCommandBuffer> cb = g->cb;
     g->enc = nil;
     g->cb = nil;
+    if (cb.status == MTLCommandBufferStatusError) throw gpu_error(std::string("Metal command buffer failed: ") + cb.error.localizedDescription.UTF8String);
+    g->last_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
 }
 
 double gpu_last_ms(const gpu * g) { return g->last_ms; }

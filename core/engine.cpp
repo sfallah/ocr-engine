@@ -29,7 +29,9 @@ struct engine {
     enc_clip  clip;
     enc_qwen  qwen;
     decoder * dec = nullptr;
-    uint32_t  n_ctx = 0;
+    uint32_t  n_ctx = 0, n_ctx_open = 0;      // of the decoder now, and as it was opened
+    bool      kv_f16 = false;
+    bool      views = false;                  // the encoders are set up
     bool      grows = false;                  // n_ctx follows the document, up to the model's context
     prompt_plan plan;                         // of the last run, with its features
     gbuf      image, tiles;
@@ -46,10 +48,12 @@ static const int      max_text = 256;   // prompt tokens around the image that t
 // The encoders and the pixel buffer: the 1024 view, and tiles up to the largest grid the preprocessing makes. With
 // all, DeepSeek-OCR's single views of 512 and 1280 too (Small's 640 is the tiles').
 static bool set_up_views(engine * e, bool all, std::string & err) {
+    e->views = false;
     enc_sam_free(e->sam);
     enc_clip_free(e->clip);
     enc_qwen_free(e->qwen);
     gpu_free(e->g, e->pixels);
+    e->pixels = {};
     bool ok;
     if (e->v2) {
         const uint32_t n = (uint32_t) e->max_tiles;
@@ -69,7 +73,47 @@ static bool set_up_views(engine * e, bool all, std::string & err) {
     e->pixels = gpu_try_alloc(e->g, e->pixel_bytes);
     if (ok && !e->pixels.id) { err = "not enough GPU memory for the pixels"; ok = false; }
     e->all_set_up = all && ok;
+    e->views = ok;
     return ok;
+}
+
+// the encoders and the decoder, at open and again after release()
+static bool set_up(engine * e, std::string & err) {
+    if (!e->views && !set_up_views(e, false, err)) return false;
+    if (!e->dec) e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, e->n_ctx = e->n_ctx_open, false, err, e->kv_f16);
+    return e->dec != nullptr;
+}
+
+// everything a page leaves on the GPU except the model files
+static void release(engine * e) {
+    try { gpu_sync(e->g); } catch (const gpu_error &) {}   // the ops of the failed page
+    dec_close(e->dec);
+    e->dec = nullptr;
+    enc_clip_free(e->clip);
+    enc_qwen_free(e->qwen);
+    enc_sam_free(e->sam);
+    for (gbuf * b : { &e->pixels, &e->tile_pixels, &e->doc_global, &e->doc_tiles }) {
+        gpu_free(e->g, *b);
+        *b = {};
+    }
+    e->tile_bytes = e->doc_global_bytes = e->doc_tiles_bytes = 0;
+    e->image = e->tiles = e->feat = {};
+    e->views = e->all_set_up = false;
+    e->plan = {};
+}
+
+// f() as a run of the engine: out of memory is an error, and the next run sets up anew
+template <typename F> static bool run(engine * e, std::string & err, F f) {
+    e->feat = {};
+    try {
+        return set_up(e, err) && f();
+    } catch (const gpu_error & x) {
+        err = x.what();
+    } catch (const std::bad_alloc &) {
+        err = "not enough memory";
+    }
+    release(e);
+    return false;
 }
 
 static double now_ms() {
@@ -110,7 +154,8 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
         const uint32_t n_prompt = (e->v2 ? 144 * e->max_tiles + 257 : 110 * e->max_tiles + 273) + max_text;
         e->grows = n_ctx == 0 && e->window;
         if (n_ctx == 0) n_ctx = (n_prompt + (e->window ? e->window : e->ctx_len) + 15) / 16 * 16;
-        e->n_ctx = n_ctx;
+        e->n_ctx_open = n_ctx;
+        e->kv_f16 = kv_f16 < 0 ? !e->dash : kv_f16 != 0;
     }
     ok = ok && (e->g = gpu_open(err)) != nullptr;
     if (ok) {
@@ -118,8 +163,7 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
         e->mm_buf = gpu_map(e->g, e->mm, err);
         ok = e->lm_buf.id && e->mm_buf.id;
     }
-    ok = ok && set_up_views(e, false, err);
-    ok = ok && (e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, n_ctx, false, err, kv_f16 < 0 ? !e->dash : kv_f16 != 0)) != nullptr;
+    ok = ok && run(e, err, [] { return true; });
     if (!ok) { engine_close(e); return nullptr; }
     return e;
 }
@@ -197,7 +241,8 @@ static bool start(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, 
     return dec_prefill(e->dec, plan, image, tiles, err);
 }
 
-bool engine_replay(engine * e, const std::vector<int32_t> & ids, std::string & err) {
+static bool replay(engine * e, const std::vector<int32_t> & ids, std::string & err) {
+    if (e->plan.ids.empty()) { err = "no run to repeat"; return false; }
     prompt_plan plan = e->plan;
     const uint32_t n_prompt = (uint32_t) plan.ids.size();
     for (int32_t id : ids) {
@@ -213,9 +258,7 @@ bool engine_replay(engine * e, const std::vector<int32_t> & ids, std::string & e
 
 static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err);
 
-bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
-    e->feat = {};
-    if (e->dash) return engine_ocr_pages(e, { img }, p, out, err);
+static bool ocr_page(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
     out = ocr_result();
     if (!known_mode(e, p.mode)) { err = "not a mode of this model's card"; return false; }
     // Tiny and Large are set up on their first page, not at open, to save their memory
@@ -352,12 +395,11 @@ static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const 
     return generate(e, plan, e->doc_global, {}, q, out, err);
 }
 
-bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
-    e->feat = {};
+static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
     if (!e->dash) {
         if (pages.size() > 1 && e->window) return ocr_document(e, pages, p, out, err);
         if (pages.size() != 1) { err = "the model reads one page at a time"; return false; }
-        return engine_ocr(e, pages[0], p, out, err);
+        return ocr_page(e, pages[0], p, out, err);
     }
     out = ocr_result();
     if (pages.empty()) { err = "no page"; return false; }
@@ -450,5 +492,16 @@ bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
     return true;
 }
 
-} // namespace eng
+bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
+    return run(e, err, [&] { return e->dash ? ocr_pages(e, { img }, p, out, err) : ocr_page(e, img, p, out, err); });
+}
 
+bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
+    return run(e, err, [&] { return ocr_pages(e, pages, p, out, err); });
+}
+
+bool engine_replay(engine * e, const std::vector<int32_t> & ids, std::string & err) {
+    return run(e, err, [&] { return replay(e, ids, err); });
+}
+
+} // namespace eng

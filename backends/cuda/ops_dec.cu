@@ -29,6 +29,7 @@
 #include "ops_dec.h"
 #include "quant.h"
 
+#include <memory>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -1184,7 +1185,7 @@ size_t dec_row_bytes(uint32_t type, uint32_t n_in) { return quant_format_of(type
 
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     require(dims.n_embd / dims.n_head == 128 && dims.n_expert == 64 && dims.n_used <= 7, "the decoder kernels need heads of 128, 64 experts, at most 7 picks");
-    dec_ops * o = new dec_ops;
+    std::unique_ptr<dec_ops, void (*)(dec_ops *)> o(new dec_ops, dec_ops_close);   // closed if an allocation fails
     o->g = g;
     o->dm = dims;
     o->den = gpu_alloc(g, (size_t) NCH * dims.n_head * 4);
@@ -1199,7 +1200,7 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     o->mix_u = gpu_alloc(g, MIX_ROWS * 4);
     o->mix_k = gpu_alloc(g, (size_t) dims.n_embd * 4);
     o->mix_v = gpu_alloc(g, (size_t) dims.n_embd * 4);
-    return o;
+    return o.release();
 }
 
 void dec_ops_close(dec_ops * o) {
@@ -1442,12 +1443,13 @@ void op_dec_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32
         a.q0 = 0; a.nq = 1; a.ld = nk; a.by_pos = 0;
         const uint32_t nb = (nk + 31) / 32;
         const size_t need = ((size_t) H * nk + (size_t) H * nb) * 4;
-        if (need > o->scores_cap) {
-            // at once for the most keys of the sequence, so later steps can be recorded
-            const uint64_t most = std::min<uint64_t>(lim, (uint64_t) n_ref + ring);
-            const size_t nk_max = most < UINT32_MAX ? (size_t) most : nk;
+        // for the most keys of the sequence at its first step, so the later ones can be recorded
+        const uint64_t most = std::min<uint64_t>(lim, (uint64_t) n_ref + ring);
+        const size_t nk_max = most < UINT32_MAX ? (size_t) most : nk;
+        const size_t all = std::max(need, (size_t) H * (nk_max + (nk_max + 31) / 32) * 4);
+        if (all > o->scores_cap) {
             gpu_free(g, o->scores);
-            o->scores_cap = std::max({ need, (size_t) H * (4096 + 128) * 4, (size_t) H * (nk_max + (nk_max + 31) / 32) * 4 });
+            o->scores_cap = all;
             o->scores = gpu_alloc(g, o->scores_cap);
             s = cuda_stream(g);
         }

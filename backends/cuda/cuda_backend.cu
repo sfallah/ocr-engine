@@ -48,7 +48,10 @@ static gbuf add_buffer(gpu * g, char * p) {
     return { (uint32_t) g->bufs.size() - 1, 0 };
 }
 
+int gpu_fail_in = 0;
+
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
+    if (gpu_fail_in && --gpu_fail_in <= 0) return {};
     char * p = nullptr;
     if (cudaMalloc(&p, bytes ? bytes : 16) != cudaSuccess) { cudaGetLastError(); return {}; }
     gpu_sync(g);
@@ -59,12 +62,12 @@ gbuf gpu_try_alloc(gpu * g, size_t bytes) {
 
 gbuf gpu_alloc(gpu * g, size_t bytes) {
     const gbuf b = gpu_try_alloc(g, bytes);
-    if (!b.id) { fprintf(stderr, "not enough GPU memory for a buffer of %zu bytes\n", bytes); abort(); }
+    if (!b.id) throw gpu_error("not enough GPU memory for a buffer of " + std::to_string(bytes) + " bytes");
     return b;
 }
 
 void gpu_free(gpu * g, gbuf b) {
-    if (b.id == 0) return;
+    if (b.id == 0 || !g->bufs[b.id]) return;
     gpu_sync(g);
     CUDA_CHECK(cudaFree(g->bufs[b.id]));
     g->bufs[b.id] = nullptr;
@@ -120,9 +123,13 @@ double gpu_last_ms(const gpu * g) { return g->last_ms; }
 
 // A file with block-quantized tensors: their rows as quant_pack_row lays them out, each tensor on 128 bytes
 static gbuf map_packed(gpu * g, const gguf_file & f, std::string & err) {
-    const size_t CHUNK = 64u << 20;
+    size_t CHUNK = 64u << 20;
     std::vector<const gguf_tensor *> ts;
-    for (const auto & t : f.tensors()) ts.push_back(&t.second);
+    // a tensor the engine does not read stays out: its size is unknown, and who needs it reports its type
+    for (const auto & t : f.tensors()) {
+        const uint32_t type = t.second.type;
+        if (type == TENSOR_F32 || type == TENSOR_F16 || type == TENSOR_BF16 || quant_format_of(type).n) ts.push_back(&t.second);
+    }
     std::sort(ts.begin(), ts.end(), [](const gguf_tensor * a, const gguf_tensor * b) { return a->offset < b->offset; });
     struct place { size_t at, row_in, row_out, rows; };
     std::vector<place> ps;
@@ -136,6 +143,7 @@ static gbuf map_packed(gpu * g, const gguf_file & f, std::string & err) {
         } else {
             p.row_in = p.row_out = t->count() * (t->type == TENSOR_F32 ? 4 : 2);
         }
+        if (q.n) CHUNK = std::max(CHUNK, p.row_out);
         at[t->offset] = total;
         ps.push_back(p);
         total += (p.rows * p.row_out + 127) / 128 * 128;

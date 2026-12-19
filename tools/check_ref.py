@@ -643,7 +643,7 @@ def resize_vs_torch(V, grid, n_clip):
                      f'(rel L2 {err(ref, y64)[0]:.1e}); against the same call in float32 rel L2 {err(ref, y32)[0]:.1e}')
 
     kw = dict(mode='bicubic', antialias=True, align_corners=False)
-    pos = V('v.sam.pos_embd.weight')
+    pos = V('v.sam.pos_embd.weight')[None]
     cmp(f'SAM position table {pos.shape[1]}x{pos.shape[2]} -> {grid}x{grid} (bicubic, antialias)', R.sam_pos_table(V, grid),
         lambda t: F.interpolate(t.permute(0, 3, 1, 2), size=(grid, grid), **kw).permute(0, 2, 3, 1)[0], pos)
     if n_clip is not None:
@@ -1186,7 +1186,7 @@ def sensitivity_tiles(case, hf, V, L, tol, out_dir):
         return F.interpolate(T(x).permute(2, 0, 1)[None], size=(size, size), **kw)[0].permute(1, 2, 0).numpy()
 
     def sam_pos(fn):
-        return lambda V_, grid: fn(V_('v.sam.pos_embd.weight')[0], grid)
+        return lambda V_, grid: fn(V_('v.sam.pos_embd.weight'), grid)
 
     def clip_pos(fn):
         def table(V_, n_tokens):

@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 namespace eng {
@@ -31,12 +32,16 @@ void  gpu_close(gpu * g);
 // what the bits of a result depend on besides the code: "cuda sm_89", "metal <device name>"
 std::string gpu_arch(gpu * g);
 
-gbuf  gpu_alloc(gpu * g, size_t bytes);     // zeroed
+// out of GPU memory; what was allocated stays, and the ops encoded so far are of no use
+struct gpu_error : std::runtime_error { using std::runtime_error::runtime_error; };
+
+gbuf  gpu_alloc(gpu * g, size_t bytes);     // zeroed; throws gpu_error
 gbuf  gpu_try_alloc(gpu * g, size_t bytes); // zeroed; none if out of memory
-void  gpu_free(gpu * g, gbuf b);
+extern int gpu_fail_in;                     // for tests: the n-th allocation from now fails, 0 = none, -1 = all
+void  gpu_free(gpu * g, gbuf b);            // nothing if it is free already
 void  gpu_write(gpu * g, gbuf b, const void * src, size_t bytes);
 void  gpu_read(gpu * g, gbuf b, void * dst, size_t bytes);   // syncs first
-void  gpu_sync(gpu * g);                    // run what was encoded and wait
+void  gpu_sync(gpu * g);                    // run what was encoded and wait; Metal throws gpu_error if it failed
 double gpu_last_ms(const gpu * g);          // GPU time of the last sync
 
 // The ops encoded between the two run as one replay (CUDA: a graph, updated in place when the ops repeat with new

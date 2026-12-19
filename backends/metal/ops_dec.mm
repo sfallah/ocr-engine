@@ -4,6 +4,7 @@
 #include "ops_dec.h"
 #include "quant.h"
 
+#include <memory>
 #include <algorithm>
 #include <cmath>
 
@@ -67,7 +68,7 @@ size_t dec_row_bytes(uint32_t type, uint32_t n_in) {
 }
 
 dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
-    dec_ops * o = new dec_ops;
+    std::unique_ptr<dec_ops, void (*)(dec_ops *)> o(new dec_ops, dec_ops_close);   // closed if an allocation fails
     o->g = g;
     o->dm = dims;
     o->part_v = gpu_alloc(g, N_PART * 4);
@@ -79,7 +80,7 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
         o->kf = gpu_alloc(g, (size_t) dims.n_embd * 4);
         o->vf = gpu_alloc(g, (size_t) dims.n_embd * 4);
     }
-    return o;
+    return o.release();
 }
 
 void dec_ops_close(dec_ops * o) {
@@ -188,7 +189,9 @@ void op_dec_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32
     gpu * g = o->g;
     if (kv16 && n != 1) { fprintf(stderr, "ops_dec: an f16 cache is read by decode steps only\n"); abort(); }
     const uint32_t n_head = o->dm.n_head, ld = std::min(pos0 + n, lim), hd = o->dm.n_embd / n_head;
-    const size_t need = dec_rows(std::min(n, Q_BLOCK)) * n_head * ld * 4;
+    // a step asks for the most keys of its sequence, so the buffer does not grow with every one
+    const uint64_t most = std::min<uint64_t>(lim, (uint64_t) n_ref + ring);
+    const size_t need = dec_rows(std::min(n, Q_BLOCK)) * n_head * (n == 1 && most < UINT32_MAX ? std::max<size_t>(ld, most) : ld) * 4;
     if (need > o->scores_cap) {
         gpu_free(g, o->scores);
         o->scores = gpu_alloc(g, need);

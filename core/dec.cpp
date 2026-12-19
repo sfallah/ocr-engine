@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 namespace eng {
@@ -372,10 +373,10 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         err = "the language model has a sliding window but no context length";
         return nullptr;
     }
-    // what the kernels assume: whole chains and tiles, two experts per lane of the top-k, a head of 32-value tiles
+    // the one shape of the four models; the kernels are written for its widths
     const int64_t n_ffs = n_shared * n_ff_exp, hd = n_head > 0 ? n_embd / n_head : 0;
-    if (n_ctx == 0 || n_layer < 1 || n_embd % 64 || n_ff % 64 || n_ff_exp % 64 || n_ffs % n_ff_exp || n_ffs == 0 || n_vocab % 32 || n_expert != 64 ||
-        n_used < 1 || n_used > 7 || hd * n_head != n_embd || hd % 32 || window < 0 || n_seq < 1) {
+    if (n_ctx == 0 || n_layer < 1 || n_embd != 1280 || n_ff != 6848 || n_ff_exp != 896 || n_ffs != 1792 || n_vocab % 32 || n_expert != 64 ||
+        n_used < 1 || n_used > 7 || hd != 128 || window < 0 || n_seq < 1) {
         err = "the language model has a shape the decoder does not support";
         return nullptr;
     }
@@ -396,7 +397,7 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         }
     }
 
-    decoder * d = new decoder;
+    std::unique_ptr<decoder, void (*)(decoder *)> d(new decoder, dec_close);   // closed if an allocation fails
     d->g = g;
     d->n_ctx = (uint32_t) std::min<int64_t>(n_ctx, n_seq); d->n_layer = (uint32_t) n_layer; d->n_embd = (uint32_t) n_embd; d->n_head = (uint32_t) n_head; d->n_vocab = (uint32_t) n_vocab;
     d->n_expert = (uint32_t) n_expert; d->n_used = (uint32_t) n_used; d->n_ff_exp = (uint32_t) n_ff_exp;
@@ -460,7 +461,11 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
     d->separator = tensor(mm, mm_buf, "v.view_seperator", TENSOR_F32, { c });
     // DeepSeek-OCR-2 has no newline, and no plan of it a newline slot: the binding only has to be valid
     d->newline = mm.tensor("v.image_newline") ? tensor(mm, mm_buf, "v.image_newline", TENSOR_F32, { c }) : d->separator;
-    if (!err.empty()) { delete d; return nullptr; }
+    if (!err.empty()) return nullptr;
+
+    const size_t cache_bytes = (size_t) n_layer * dec_rows(d->n_ctx) * c * (kv_f16 ? 2 : 4);
+    d->kc = gpu_alloc(g, cache_bytes);
+    d->vc = gpu_alloc(g, cache_bytes);
 
     if (dash) {
         uint64_t n_s = 0, n_f = 0, n_t = 0, n_p = 0;
@@ -472,7 +477,6 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
             !lm.get_int(pd + "page_token_id", pg) || !lm.get_int(pr + "page_mod", mod) || !lm.get_f32(pd + "sigma", sigma) ||
             !lm.get_f32(pd + "norm_epsilon", d->dash_eps) || sigma <= 0) {
             err = "the language model lacks a key of its routed attention";
-            delete d;
             return nullptr;
         }
         d->dash = true;
@@ -504,17 +508,14 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
     d->rope = gpu_alloc(g, tab.size() * 4);
     gpu_write(g, d->rope, tab.data(), tab.size() * 4);
 
-    const size_t cache_bytes = (size_t) n_layer * dec_rows(d->n_ctx) * c * (kv_f16 ? 2 : 4);
-    d->kc = gpu_alloc(g, cache_bytes);
-    d->vc = gpu_alloc(g, cache_bytes);
     d->hn = gpu_alloc(g, c * 4);
     d->logits = gpu_alloc(g, (size_t) n_vocab * 4);
     d->id = gpu_alloc(g, 4);
     d->slot1 = gpu_alloc(g, 8);
     d->ban = gpu_alloc(g, 4);
     d->ops = dec_ops_open(g, { d->n_embd, d->n_head, d->n_expert, d->n_used, d->n_ff_exp, d->eps, kv_f16, d->dash });
-    reserve(d, 1);
-    return d;
+    reserve(d.get(), 1);
+    return d.release();
 }
 
 void dec_close(decoder * d) {
