@@ -130,7 +130,7 @@ void model(const std::string & name, const std::string & lm, const std::string &
 
 // the pages of a folder, each once, over 1 to 16 places, and where the time of a step goes; no page twice, since copies
 // in step pick the same experts
-void speed(const std::string & lm, const std::string & mm, const std::string & dir, size_t n_pages, std::vector<uint32_t> places) {
+void speed(const std::string & lm, const std::string & mm, const std::string & dir, size_t n_pages, std::vector<uint32_t> places, bool brief) {
     std::string err;
     engine * e = engine_open(lm, mm, 0, err, 1);
     CHECK(e != nullptr);
@@ -158,8 +158,8 @@ void speed(const std::string & lm, const std::string & mm, const std::string & d
     printf("%zu pages, %zu tokens\n", pages.size(), tokens);
     std::vector<std::vector<double>> stages;
     for (uint32_t slots : places) {
-        const timing t = together(e, all, slots, limit, false);
-        printf("%2u places %5.0f tok/s, %5.2f ms a step while full (%zu steps); %5.0f tok/s in all\n", slots, slots * t.full_steps / t.full, t.full / t.full_steps * 1e3,
+        const timing t = brief ? timing() : together(e, all, slots, limit, false);
+        if (!brief) printf("%2u places %5.0f tok/s, %5.2f ms a step while full (%zu steps); %5.0f tok/s in all\n", slots, slots * t.full_steps / t.full, t.full / t.full_steps * 1e3,
                t.full_steps, t.tokens / t.all);
         std::vector<double> ms(DEC_T_COUNT);
         const timing q = together(e, { all.begin(), all.begin() + std::min<size_t>(slots, all.size()) }, slots, 150, false, ms.data());
@@ -167,7 +167,7 @@ void speed(const std::string & lm, const std::string & mm, const std::string & d
         const timing w = together(e, { all.begin(), all.begin() + std::min<size_t>(slots, all.size()) }, slots, 150, false);
         double sum = 0;
         for (double x : ms) sum += x;
-        printf("          the first 150 steps: %.2f ms a step, the stages below add up to %.2f\n", w.all / w.steps * 1e3, sum);
+        printf("          the first 150 steps: %.2f ms a step, %.2f while full (%zu), the stages below add up to %.2f\n", w.all / w.steps * 1e3, w.full / w.full_steps * 1e3, w.full_steps, sum);
         stages.push_back(ms);
     }
     printf("ms a step with a sync after every stage, at these places\n");
@@ -183,19 +183,15 @@ void speed(const std::string & lm, const std::string & mm, const std::string & d
 
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-#ifdef __APPLE__
-    printf("gpu_seqs: not on Metal yet\n");
-    return 0;
-#endif
     const std::string m = test_arg(argc, argv, 1) + "/", eval = test_arg(argc, argv, 2) + "/image/eval/";
     const std::string ds = m + "deepseek-ai/", bd = m + "baidu/";
     const size_t limit = argc > 3 ? atoi(argv[3]) : 4096;
     const std::string only = argc > 4 ? argv[4] : "";
-    if (argc > 6) {   // <limit> <decoder> <folder> <pages> [places ...]
+    if (argc > 6) {   // <limit> <decoder> <folder> <pages> [places ...]; limit > 0: the first 150 steps only
         std::vector<uint32_t> places;
         for (int i = 7; i < argc; i++) places.push_back(atoi(argv[i]));
         if (places.empty()) places = { 1, 2, 4, 8, 16 };
-        speed(m + only, ds + "mmproj-deepseek-ocr-bf16.gguf", argv[5], atoi(argv[6]), places);
+        speed(m + only, ds + "mmproj-deepseek-ocr-bf16.gguf", argv[5], atoi(argv[6]), places, limit > 0);
         return test_result("gpu_seqs");
     }
     const auto want = [&](const char * n) { return only.empty() || only == n; };

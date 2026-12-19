@@ -20,6 +20,7 @@ struct EmbedArgs { uint32_t c4; };
 struct MmArgs { uint32_t n_in, n_out, routed, res, chunk, e0; };
 struct UnpackArgs { uint32_t n_in, n_out, row0, routed, e0; };
 struct ChunkArgs { uint32_t per, n_expert, up_blocks, down_blocks; };
+struct FewArgs { uint32_t n_in, n_out, routed, res, rows; };
 struct SvArgs { uint32_t n_in, n_out, res; };
 struct RopeArgs { uint32_t n_embd, head_dim, pos0; };
 struct AttnArgs { uint32_t n_embd, n_head, pos0, q0, ld, n_ref, lim, ring; float scale; };
@@ -118,6 +119,15 @@ void op_dec_embed(dec_ops * o, gbuf slots, gweight tok, gbuf global, gbuf tiles,
                kernel(g, "embed", { tok.type }), o->dm.n_embd / 4, n);
 }
 
+// so few rows read a quantized matrix as it is stored, more unpack it first
+static bool few(uint32_t type, uint32_t n) { return type != TENSOR_BF16 && n <= DEC_SEQS; }
+
+static id<MTLComputeCommandEncoder> bind_few(gpu * g, const FewArgs & a, std::initializer_list<gbuf> bufs) {
+    id<MTLComputeCommandEncoder> c = eng::bind(g, a, bufs);
+    [c setThreadgroupMemoryLength:32 * 32 * 4 atIndex:0];
+    return c;
+}
+
 // room for N_UNPACK experts in f32
 static size_t unpack_floats(const dec_ops * o) { return (size_t) N_UNPACK * o->dm.n_ff_exp * o->dm.n_embd; }
 
@@ -133,6 +143,11 @@ void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, u
     if (n == 1) {
         const SvArgs a = { n_in, n_out, r.id != 0 };
         metal_groups(bind(g, a, { x, w.b, w.b, w.b, y, y, y, res }), kernel(g, "sv", { w.type }), n_out / 4);
+    } else if (few(w.type, n)) {
+        const FewArgs a = { n_in, n_out, 0, r.id != 0, n };
+        id<MTLComputeCommandEncoder> e = bind_few(g, a, { x, w.b, y, res, x, x });
+        [e setComputePipelineState:kernel(g, "few", { w.type })];
+        [e dispatchThreadgroups:MTLSizeMake(dec_rows(n) / 16, n_out / 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else if (w.type != TENSOR_BF16) {
         const uint32_t fit = (uint32_t) (unpack_floats(o) / n_in / 32 * 32);
         const MmArgs a = { n_in, n_out, 0, r.id != 0, 0, 0 };
@@ -251,18 +266,23 @@ void op_dec_group(dec_ops * o, gbuf xn, gbuf sel, gbuf xg, uint32_t n) {
     metal_grid(bind(g, ra, { xn, o->src, o->ind, xg }), kernel(g, "gather_rows"), c / 4, dec_grouped_rows(o, n));
 }
 
-static void indirect(gpu * g, id<MTLComputeCommandEncoder> e, const char * fn, gbuf grids, size_t i) {
-    [e setComputePipelineState:kernel(g, fn)];
-    [e dispatchThreadgroupsWithIndirectBuffer:g->bufs[grids.id] indirectBufferOffset:grids.offset + i * 12 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+static void indirect(gpu * g, id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> fn, gbuf grids, size_t i, uint32_t threads = 32) {
+    [e setComputePipelineState:fn];
+    [e dispatchThreadgroupsWithIndirectBuffer:g->bufs[grids.id] indirectBufferOffset:grids.offset + i * 12 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
 // y = the grouped rows of x by the matrices of their experts; down: the way back from n_ff_exp
-static void routed_mm(dec_ops * o, gbuf x, gweight w, gbuf y, bool down) {
+static void routed_mm(dec_ops * o, gbuf x, gweight w, gbuf y, uint32_t n, bool down) {
     gpu * g = o->g;
     const uint32_t c = o->dm.n_embd, f = o->dm.n_ff_exp, n_in = down ? f : c, n_out = down ? c : f, n_expert = o->dm.n_expert;
     MmArgs a = { n_in, n_out, 1, 0, 0, 0 };
+    if (few(w.type, n)) {
+        const FewArgs fa = { n_in, n_out, 1, 0, 0 };
+        indirect(g, bind_few(g, fa, { x, w.b, y, x, o->tile, o->cnt }), kernel(g, "few", { w.type }), o->ind, down, 256);
+        return;
+    }
     if (w.type == TENSOR_BF16) {
-        indirect(g, bind(g, a, { x, w.b, y, x, o->tile, o->tile }), "mm", o->ind, down);
+        indirect(g, bind(g, a, { x, w.b, y, x, o->tile, o->tile }), kernel(g, "mm"), o->ind, down);
         return;
     }
     const uint32_t n_chunk = (n_expert + N_UNPACK - 1) / N_UNPACK;
@@ -278,20 +298,23 @@ static void routed_mm(dec_ops * o, gbuf x, gweight w, gbuf y, bool down) {
     for (a.chunk = 0; a.chunk < n_chunk; a.chunk++) {
         a.e0 = a.chunk * N_UNPACK;
         unpack(o, w, { n_in, n_out, 0, 1, a.e0 }, n_out, std::min(N_UNPACK, n_expert - a.e0));
-        indirect(g, bind(g, a, { x, o->wf, y, x, o->tile, o->at }), "mm_f32", o->grid, a.chunk * 2 + down);
+        indirect(g, bind(g, a, { x, o->wf, y, x, o->tile, o->at }), kernel(g, "mm_f32"), o->grid, a.chunk * 2 + down);
     }
 }
 
 void op_dec_routed_in(dec_ops * o, gbuf xg, gweight up_e, gweight gate_e, gbuf u, gbuf a, uint32_t n) {
     const uint32_t f = o->dm.n_ff_exp;
-    routed_mm(o, xg, up_e, u, false);
-    routed_mm(o, xg, gate_e, a, false);
+    const bool apart = (up_e.type == TENSOR_BF16 || few(up_e.type, n)) && (gate_e.type == TENSOR_BF16 || few(gate_e.type, n));
+    if (apart) metal_parallel(o->g, true);
+    routed_mm(o, xg, up_e, u, n, false);
+    routed_mm(o, xg, gate_e, a, n, false);
+    if (apart) metal_parallel(o->g, false);
     const RowsArgs ra = { f / 4, 1, 0, 0, 0 };
     metal_grid(bind(o->g, ra, { a, u, o->ind, a }), kernel(o->g, "swiglu_rows"), f / 4, dec_grouped_rows(o, n));
 }
 
-void op_dec_routed_out(dec_ops * o, gbuf a, gweight down_e, gbuf down, uint32_t) {
-    routed_mm(o, a, down_e, down, true);
+void op_dec_routed_out(dec_ops * o, gbuf a, gweight down_e, gbuf down, uint32_t n) {
+    routed_mm(o, a, down_e, down, n, true);
 }
 
 void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint32_t n) {
@@ -300,19 +323,63 @@ void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint
 }
 
 void op_dec_linears(dec_ops * o, gbuf x, const gweight * w, const gbuf * y, uint32_t m, uint32_t n, uint32_t n_in, uint32_t n_out) {
+    bool apart = true;   // unpack and the one scratch it fills are in order
+    for (uint32_t i = 0; i < m; i++) apart = apart && (w[i].type == TENSOR_BF16 || few(w[i].type, n));
+    if (apart) metal_parallel(o->g, true);
     for (uint32_t i = 0; i < m; i++) op_dec_linear(o, x, w[i], y[i], {}, n, n_in, n_out);
+    if (apart) metal_parallel(o->g, false);
 }
-
-// steps of several sequences: not on Metal yet
-void op_dec_seqs_reserve(dec_ops *, uint32_t, uint32_t) { throw gpu_error("steps of several sequences are not on Metal yet"); }
-void op_dec_seqs_attn(dec_ops *, gbuf, gbuf, gbuf, gbuf, const dec_cache_at *, gbuf, uint32_t, bool) {}
-void op_dec_seqs_argmax(dec_ops *, gbuf, gbuf, const uint32_t *, gbuf, uint32_t, uint32_t) {}
 
 void op_dec_argmax(dec_ops * o, gbuf logits, gbuf ban, uint32_t n_banned, gbuf id, uint32_t n) {
     gpu * g = o->g;
     const ArgmaxArgs a = { n, N_PART, n_banned };
     metal_groups(bind(g, a, { logits, ban, o->part_v, o->part_i }), kernel(g, "argmax_part"), N_PART);
     metal_groups(bind(g, a, { o->part_v, o->part_i, id }), kernel(g, "argmax_final"), 1);
+}
+
+static gbuf row_of(gbuf b, uint64_t row, uint32_t bytes) { return { b.id, b.offset + row * bytes }; }
+
+void op_dec_seqs_reserve(dec_ops * o, uint32_t n, uint32_t n_keys) {
+    const size_t need = (size_t) n * o->dm.n_head * n_keys * 4;
+    if (need <= o->scores_cap) return;
+    gpu_free(o->g, o->scores);
+    o->scores = gpu_alloc(o->g, need);
+    o->scores_cap = need;
+}
+
+// the ops of a step of one sequence, each for all of them side by side
+void op_dec_seqs_attn(dec_ops * o, gbuf tab, gbuf q, gbuf k, gbuf v, const dec_cache_at * at, gbuf y, uint32_t n, bool kv16) {
+    gpu * g = o->g;
+    const uint32_t f32 = o->dm.n_embd * 4, cell = o->dm.n_embd * (kv16 ? 2 : 4), n_head = o->dm.n_head, hd = o->dm.n_embd / n_head;
+    const uint32_t room = (uint32_t) (o->scores_cap / n / 16 * 16);
+    metal_parallel(g, true);
+    for (uint32_t i = 0; i < n; i++) op_dec_rope(o, tab, row_of(q, i, f32), row_of(k, i, f32), 1, at[i].pos);
+    metal_barrier(g);
+    for (uint32_t i = 0; i < n; i++) {
+        const dec_cache_at & c = at[i];
+        const uint32_t row = c.pos < c.n_ref ? c.pos : c.n_ref + (c.pos - c.n_ref) % c.ring;
+        metal_grid(bind(g, 0u, { row_of(k, i, f32), row_of(v, i, f32), row_of(c.k, row, cell), row_of(c.v, row, cell) }),
+                   kernel(g, kv16 ? "store_kv" : "store_kv_f32"), o->dm.n_embd / 4, 1);
+    }
+    for (bool mix : { false, true }) {
+        metal_barrier(g);
+        for (uint32_t i = 0; i < n; i++) {
+            const dec_cache_at & c = at[i];
+            const uint32_t ld = std::min(c.pos + 1, c.lim);
+            const AttnArgs a = { o->dm.n_embd, n_head, c.pos, 0, ld, c.n_ref, c.lim, c.ring, (float) (1.0 / std::sqrt((double) hd)) };
+            const gbuf s = row_of(o->scores, i, room);
+            if (!mix) metal_grid(bind(g, a, { row_of(q, i, f32), c.k, s }), kernel(g, kv16 ? "attn_scores_f16" : "attn_scores"), ld, n_head, 1);
+            else metal_groups(bind(g, a, { s, c.v, row_of(y, i, f32) }), kernel(g, kv16 ? "attn_mix_f16" : "attn_mix"), hd / 8, n_head, 1);
+        }
+    }
+    metal_parallel(g, false);
+}
+
+void op_dec_seqs_argmax(dec_ops * o, gbuf logits, gbuf ban, const uint32_t * ban_end, gbuf id, uint32_t n, uint32_t n_vocab) {
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t b0 = i ? ban_end[i - 1] : 0;
+        op_dec_argmax(o, row_of(logits, i, n_vocab * 4), ban.id ? row_of(ban, b0, 4) : logits, ban_end[i] - b0, row_of(id, i, 4), n_vocab);
+    }
 }
 
 void op_dec_dash_qk(dec_ops * o, gbuf a, gweight ga, gbuf b, gweight gb, gbuf tab, uint32_t n, uint32_t pos0, float eps) {

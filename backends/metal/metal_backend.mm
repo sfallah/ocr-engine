@@ -104,6 +104,11 @@ id<MTLComputeCommandEncoder> metal_encoder(gpu * g) {
     return g->enc;
 }
 
+void metal_parallel(gpu * g, bool on) {
+    [metal_encoder(g) endEncoding];
+    g->enc = [g->cb computeCommandEncoderWithDispatchType:on ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+}
+
 id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn, std::initializer_list<uint32_t> consts) {
     std::string key = std::string(file) + ":" + fn;
     for (uint32_t c : consts) key += "," + std::to_string(c);

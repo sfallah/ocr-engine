@@ -32,6 +32,10 @@ id<MTLComputeCommandEncoder> metal_encoder(gpu * g);
 // with the compiler's message on an error
 id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn, std::initializer_list<uint32_t> consts = {});
 
+// on: the dispatches from here on may run side by side, but for metal_barrier between them
+void metal_parallel(gpu * g, bool on);
+inline void metal_barrier(gpu * g) { [g->enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+
 inline void metal_bind(id<MTLComputeCommandEncoder> e, gpu * g, gbuf b, int index) {
     [e setBuffer:g->bufs[b.id] offset:b.offset atIndex:index];
 }

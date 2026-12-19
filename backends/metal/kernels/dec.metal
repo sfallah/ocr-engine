@@ -263,6 +263,96 @@ kernel void sv(constant SvArgs & a [[buffer(0)]], device const float * X [[buffe
     if (c == 0) Y[row] = a.res ? R[row] + s : s;
 }
 
+struct FewArgs { uint n_in; uint n_out; uint routed; uint res; uint rows; };
+
+// the first M rows of a tile times 4 output rows from o0 on; a weight is read once for all of them, a lane owns one chain
+template <uint M>
+static inline void few_rows(constant FewArgs & a, device const float * x, device const uchar * w, device float * y, device const float * r, uint o0, ushort ti) {
+    const uint c = ti % 8, per = a.n_in / 8, at = c * per, o = o0 + ti / 8;
+    device const uchar * row = w + o * row_bytes(T0, a.n_in);
+    float p[M];
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < M; ++m) p[m] = 0;
+    group g = {};
+    for (uint b = 0; b < per; b += 8) {
+        const uint i = at + b;
+        if (b == 0 || i % GROUP == 0) g = group_at(T0, row, i);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; j += 4) {
+            const float4 v = weights(T0, g, i % GROUP + j);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < M; ++m) p[m] = chain4(*(device const packed_float4 *) (x + m * a.n_in + i + j), v, p[m]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint m = 0; m < M; ++m) {
+        const float s = fold8(p[m], ti);
+        if (c == 0) y[m * a.n_out + o] = a.res ? r[m * a.n_out + o] + s : s;
+    }
+}
+
+// the first 8 H rows of a tile times 8 output rows from o0 on, on the matrix unit: F holds the unpacked weights of 32 inputs
+template <uint H>
+static inline void few_tile(constant FewArgs & a, device const float * x, device const uchar * w, device float * y, device const float * r, uint o0, ushort ti,
+                            threadgroup float * F) {
+    const simdgroup_float8x8 one = simdgroup_float8x8(1.0f);
+    simdgroup_float8x8 ms[H], mp[H];
+    for (uint h = 0; h < H; ++h) ms[h] = mp[h] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    device const uchar * row = w + (o0 + ti / 4) * row_bytes(T0, a.n_in);
+    const uint per = a.n_in / 8, l = ti % 4 * 8;
+    for (uint i = 0; i < a.n_in; i += GROUP) {
+        const group g = group_at(T0, row, i);
+        for (uint j = l; j < l + 8; j += 4) *(threadgroup float4 *) (F + ti / 4 * GROUP + j) = weights(T0, g, j);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = 0; b < GROUP; b += 8) {
+            simdgroup_float8x8 mw;
+            simdgroup_load(mw, F + b, GROUP, 0, true);
+            for (uint h = 0; h < H; ++h) {
+                simdgroup_float8x8 mx;
+                simdgroup_load(mx, x + (ulong) h * 8 * a.n_in + i + b, a.n_in);
+                simdgroup_multiply_accumulate(mp[h], mx, mw, mp[h]);
+            }
+            if ((i + b + 8) % per) continue;
+            for (uint h = 0; h < H; ++h) {   // the end of a chain
+                simdgroup_multiply_accumulate(ms[h], mp[h], one, ms[h]);
+                mp[h] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint h = 0; h < H; ++h) {
+        const ulong at = (ulong) h * 8 * a.n_out + o0;
+        if (a.res) {
+            simdgroup_float8x8 mr;
+            simdgroup_load(mr, r + at, a.n_out);
+            simdgroup_multiply_accumulate(ms[h], mr, one, ms[h]);
+        }
+        simdgroup_store(ms[h], y + at, a.n_out);
+    }
+}
+
+// mm for few rows, straight from stored weights of any type: the same tiles and bits, in smaller pieces, 8 simdgroups to
+// 32 output rows. CNT[e] = rows of expert e.
+kernel void few(constant FewArgs & a [[buffer(0)]], device const float * X [[buffer(1)]], device const uchar * W [[buffer(2)]],
+                device float * Y [[buffer(3)]], device const float * R [[buffer(4)]], device const uint * TILE [[buffer(5)]],
+                device const uint * CNT [[buffer(6)]], threadgroup float * F [[threadgroup(0)]], uint3 tg [[threadgroup_position_in_grid]],
+                ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint e = a.routed ? TILE[tg.x] : 0, n = a.routed ? CNT[e] : a.rows - tg.x * 16, o0 = tg.y * 32;
+    device const float * x = X + (ulong) tg.x * 16 * a.n_in;
+    device const uchar * w = W + (ulong) e * a.n_out * row_bytes(T0, a.n_in);
+    device float * y = Y + (ulong) tg.x * 16 * a.n_out;
+    device const float * r = R + (ulong) tg.x * 16 * a.n_out;
+    if (n > 4) {
+        if (sg >= 4) return;
+        threadgroup float * f = F + sg * 8 * GROUP;
+        if (n <= 8) few_tile<1>(a, x, w, y, r, o0 + sg * 8, ti, f);
+        else few_tile<2>(a, x, w, y, r, o0 + sg * 8, ti, f);
+    }
+    else if (n == 1) few_rows<1>(a, x, w, y, r, o0 + sg * 4, ti);
+    else if (n == 2) few_rows<2>(a, x, w, y, r, o0 + sg * 4, ti);
+    else few_rows<4>(a, x, w, y, r, o0 + sg * 4, ti);
+}
+
 // ---- attention
 
 struct RopeArgs { uint n_embd; uint head_dim; uint pos0; };
@@ -402,6 +492,12 @@ kernel void store_kv(constant uint & unused [[buffer(0)]], device float4 * K [[b
     VC[gid] = v;
     K[gid] = float4(k);
     V[gid] = float4(v);
+}
+
+kernel void store_kv_f32(constant uint & unused [[buffer(0)]], device const float4 * K [[buffer(1)]], device const float4 * V [[buffer(2)]],
+                         device float4 * KC [[buffer(3)]], device float4 * VC [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    KC[gid] = K[gid];
+    VC[gid] = V[gid];
 }
 
 // Of a query of a tile, after attn_scores_mm: S[q][h][m] becomes the weight of key m, DEN[q][h] the weights in the
