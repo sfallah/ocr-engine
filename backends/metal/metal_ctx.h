@@ -22,7 +22,6 @@ struct gpu {
     std::vector<uint32_t>        free_ids;
     std::unordered_map<std::string, id<MTLLibrary>>              libs;       // by kernel file
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;  // by "file:function", then the constants
-    std::string kernel_dir;
     double      last_ms = 0;
 };
 

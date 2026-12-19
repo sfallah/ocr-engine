@@ -3,11 +3,12 @@
 #include <cstdlib>
 #include <mach/vm_page_size.h>
 
-#ifndef ENG_KERNEL_DIR
-#define ENG_KERNEL_DIR "backends/metal/kernels"
-#endif
-
 namespace eng {
+
+// kernels/*.metal
+static const std::unordered_map<std::string, const char *> kernel_source = {
+#include "kernels.inc"
+};
 
 std::string gpu_arch(gpu * g) { return std::string("metal ") + [g->dev.name UTF8String]; }
 
@@ -18,8 +19,6 @@ gpu * gpu_open(std::string & err) {
     g->dev = dev;
     g->queue = [dev newCommandQueue];
     g->bufs.push_back(nil);
-    const char * dir = getenv("ENG_KERNEL_DIR");
-    g->kernel_dir = dir ? dir : ENG_KERNEL_DIR;
     return g;
 }
 
@@ -116,9 +115,7 @@ id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const cha
         lib = lt->second;
     } else {
         NSError * e = nil;
-        NSString * path = [NSString stringWithFormat:@"%s/%s", g->kernel_dir.c_str(), file];
-        NSString * src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
-        if (!src) { NSLog(@"cannot read kernel file %@", path); abort(); }
+        NSString * src = [NSString stringWithUTF8String:kernel_source.at(file)];
         MTLCompileOptions * opt = [MTLCompileOptions new];
         // the reference regime: no reassociation, and exp / sqrt / ... in their precise variants
         opt.mathMode = MTLMathModeSafe;
