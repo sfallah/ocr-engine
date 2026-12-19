@@ -311,25 +311,28 @@ __global__ void __launch_bounds__(32 * 2 * q_warps(N)) k_q_ffn_in_step(const flo
 
 // XG[t][g] = the sum of the 32 inputs of group g of row t; info[1] = rows in use
 __global__ void k_group_sums(const float * X, float * XG, size_t total, uint32_t per_row, const uint32_t * info) {
+    pdl_wait();
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total && !(info && i / per_row >= info[1])) XG[i] = group_sum(X + i * 32);
 }
 
 // k_mm over quantized weights: a group of 32 inputs a stage of x, a chain of 256 a stage of the weights
 template <typename Q, int BM, int BN, int WM, int WN, int NSB>
-__global__ void __launch_bounds__(WM * WN * 32) k_q_mm(const float * __restrict__ X, const float * __restrict__ XG, const uint8_t * __restrict__ W, float * __restrict__ Y,
-                                                      const float * __restrict__ R, uint32_t n, uint32_t n_in, uint32_t n_out, const uint32_t * tile, const uint32_t * info) {
+__global__ void __launch_bounds__(WM * WN * 32) k_q_mm(const float * X, const float * XG, mm_mats a,
+                                                      const float * R, uint32_t n, uint32_t n_in, uint32_t n_out, const uint32_t * tile, const uint32_t * info) {
     constexpr int NT = WM * WN * 32, BK = 32, LD = BK + 8, TM = BM / WM, TN = BN / WN, MI = TM / 16, NJ = TN / 8, A4 = BM * BK / 4 / NT;
     constexpr int SEG = Q::WORDS / 4, COPIES = BN * SEG;
     static_assert(A4 >= 1, "tile shape");
     extern __shared__ __align__(16) uint16_t smem_q[];
     uint16_t (*As)[BM][LD] = (uint16_t (*)[BM][LD]) smem_q;
     uint32_t (*Bs)[BN][Q::WORDS] = (uint32_t (*)[BN][Q::WORDS]) (smem_q + PIECES * BM * LD);
+    if (tile) pdl_wait();   // else the weights do not depend on the kernel before
     if (info && blockIdx.y >= info[0]) return;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, wm = warp / WN, wn = warp % WN;
     const uint32_t m0 = blockIdx.y * BM, o0 = blockIdx.x * BN;
     const size_t row_bytes = Q::row(n_in);
-    const uint8_t * w = W + ((tile ? (size_t) tile[blockIdx.y] * n_out : 0) + o0) * row_bytes;
+    float * Y = a.y[blockIdx.z];
+    const uint8_t * w = (const uint8_t *) a.w[blockIdx.z] + ((tile ? (size_t) tile[blockIdx.y] * n_out : 0) + o0) * row_bytes;
     const int ng = n_in / 32, nu = (n_in + 255) / 256;
     float acc[MI][NJ][4] = {}, sum[MI][NJ][4] = {};
     const auto issue = [&](int u) {
@@ -346,7 +349,7 @@ __global__ void __launch_bounds__(WM * WN * 32) k_q_mm(const float * __restrict_
 #pragma unroll
         for (int j = 0; j < A4; ++j) {
             const int f = tid + NT * j, r = f / (BK / 4), c = f % (BK / 4);
-            ra[j] = m0 + r < n ? __ldg((const float4 *) (X + (size_t) (m0 + r) * n_in + kt * BK + c * 4)) : make_float4(0, 0, 0, 0);
+            ra[j] = m0 + r < n ? *(const float4 *) (X + (size_t) (m0 + r) * n_in + kt * BK + c * 4) : make_float4(0, 0, 0, 0);
         }
     };
     const auto sstore = [&]() {
@@ -361,6 +364,7 @@ __global__ void __launch_bounds__(WM * WN * 32) k_q_mm(const float * __restrict_
     };
 #pragma unroll
     for (int s = 0; s < NSB - 1; ++s) issue(s);
+    if (!tile) pdl_wait();
     gload(0);
     for (int kt = 0; kt < ng; ++kt) {
         const int u = kt / 8, j8 = kt % 8;
@@ -509,13 +513,13 @@ template <typename Q> void launch_q_ffn_in(gpu * g, const float * x, const uint8
 }
 
 template <typename Q, int BM, int BN, int WM, int WN, int NSB>
-void launch_q_mm(gpu * g, const float * x, const float * xg, const uint8_t * w, float * y, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out, const uint32_t * tile, const uint32_t * info) {
+void launch_q_mm(gpu * g, const float * x, const float * xg, const mm_mats & a, uint32_t mats, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out, const uint32_t * tile, const uint32_t * info) {
     require(n_in % 32 == 0 && n_out % BN == 0, "a matrix shape the kernels do not take");
     constexpr size_t smem = (size_t) PIECES * BM * 40 * 2 + (size_t) NSB * BN * Q::WORDS * 4;
     static_assert(smem <= Q_SMEM_MAX, "shared memory");
     static bool attr = false;
     if (!attr) { allow_smem(k_q_mm<Q, BM, BN, WM, WN, NSB>); attr = true; }
-    k_q_mm<Q, BM, BN, WM, WN, NSB><<<dim3(n_out / BN, (n + BM - 1) / BM), WM * WN * 32, smem, cuda_stream(g)>>>(x, xg, w, y, r, n, n_in, n_out, tile, info);
+    pdl_launch(g, k_q_mm<Q, BM, BN, WM, WN, NSB>, dim3(n_out / BN, (n + BM - 1) / BM, mats), dim3(WM * WN * 32), smem, x, xg, a, r, n, n_in, n_out, tile, info);
     CUDA_LAUNCHED();
 }
 

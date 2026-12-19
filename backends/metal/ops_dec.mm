@@ -299,6 +299,15 @@ void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint
     metal_grid(bind(o->g, a, { down, o->row, wsel, sh.id ? sh : down, r.id ? r : down, y }), kernel(o->g, "moe_mix"), o->dm.n_embd / 4, n);
 }
 
+void op_dec_linears(dec_ops * o, gbuf x, const gweight * w, const gbuf * y, uint32_t m, uint32_t n, uint32_t n_in, uint32_t n_out) {
+    for (uint32_t i = 0; i < m; i++) op_dec_linear(o, x, w[i], y[i], {}, n, n_in, n_out);
+}
+
+// steps of several sequences: not on Metal yet
+void op_dec_seqs_reserve(dec_ops *, uint32_t, uint32_t) { throw gpu_error("steps of several sequences are not on Metal yet"); }
+void op_dec_seqs_attn(dec_ops *, gbuf, gbuf, gbuf, gbuf, const dec_cache_at *, gbuf, uint32_t, bool) {}
+void op_dec_seqs_argmax(dec_ops *, gbuf, gbuf, const uint32_t *, gbuf, uint32_t, uint32_t) {}
+
 void op_dec_argmax(dec_ops * o, gbuf logits, gbuf ban, uint32_t n_banned, gbuf id, uint32_t n) {
     gpu * g = o->g;
     const ArgmaxArgs a = { n, N_PART, n_banned };

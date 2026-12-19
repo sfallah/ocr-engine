@@ -35,6 +35,8 @@ void op_dec_rmsnorm(dec_ops * o, gbuf x, gweight gamma, gbuf y, uint32_t n);
 
 // y[n][n_out] = (r +) x W^T, W [n_out][n_in]; r none (id 0) or a tensor like y
 void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, uint32_t n_in, uint32_t n_out);
+// y[i] = x w[i]^T for up to 3 matrices of one shape and n > 1 rows
+void op_dec_linears(dec_ops * o, gbuf x, const gweight * w, const gbuf * y, uint32_t m, uint32_t n, uint32_t n_in, uint32_t n_out);
 
 // One token at position pos: xn = rmsnorm(x) * gamma, then q, k, v = xn W^T and q, k rotated (op_dec_rope); xn is
 // scratch the backend may leave unwritten. k and v are rows of the cache, in its type: f16 ones hold the values rounded
@@ -53,6 +55,24 @@ void op_dec_rope(dec_ops * o, gbuf tab, gbuf a, gbuf b, uint32_t n, uint32_t pos
 // positions before n_ref, then the latest ones up to i. More than one query is a prefill from position 0. k and v
 // are f16 with kv16 (one query only), else f32.
 void op_dec_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32_t pos0, uint32_t n_ref, uint32_t lim, uint32_t ring, bool kv16);
+
+// ---- a decode step of several sequences: row i of a tensor belongs to sequence i. Its other ops are those of a prefill
+// of n rows; the bits of a row are those of the sequence's own step.
+
+const uint32_t DEC_SEQS = 32;   // sequences of a step at most
+
+struct dec_cache_at {
+    gbuf     k, v;                     // the cache of the layer, from its row 0
+    uint32_t pos, n_ref, lim, ring;    // as op_dec_attn's
+};
+
+// buffers for steps of n sequences with up to n_keys keys each, so that the steps allocate nothing
+void op_dec_seqs_reserve(dec_ops * o, uint32_t n, uint32_t n_keys);
+// q[i] and k[i] rotated for position pos of sequence i (op_dec_rope), k[i] and v[i] stored in its cache in the cache's
+// type, then y[i] = the attention of q[i] over that cache (op_dec_attn). q, k are left rotated.
+void op_dec_seqs_attn(dec_ops * o, gbuf tab, gbuf q, gbuf k, gbuf v, const dec_cache_at * at, gbuf y, uint32_t n, bool kv16);
+// id[i] = op_dec_argmax of logits[i], its banned ids ban[ban_end[i - 1]] .. ban[ban_end[i] - 1]
+void op_dec_seqs_argmax(dec_ops * o, gbuf logits, gbuf ban, const uint32_t * ban_end, gbuf id, uint32_t n, uint32_t n_vocab);
 
 // f16 cache: rows kc, vc = the n rows of k, v rounded to f16, to nearest even; k and v are left holding the rounded
 // values

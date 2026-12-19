@@ -25,10 +25,19 @@ struct layer_w {
 
 } // namespace
 
-struct decoder {
+struct dec_seq {
+    uint32_t n_ctx = 0;
+    gbuf     kc, vc;             // [n_layer][dec_rows(n_ctx)][n_embd], keys rotated; f32 or f16
+    uint32_t n_pos = 0;          // positions of the sequence
+    uint32_t n_ref = 0;          // the first of them keep their rows of the cache, the later ones share the rows after them as a ring
+    uint32_t n_end = 0;          // where the sequence ends
+    int32_t  pending = -1;       // chosen token that is not a position yet
+};
+
+struct decoder : dec_seq {       // the sequence it computes on
     gpu *     g = nullptr;
     dec_ops * ops = nullptr;
-    uint32_t  n_ctx = 0, n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_ff_exp = 0;
+    uint32_t  n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_ff_exp = 0;
     uint32_t  win = 0, n_seq = 0;   // sliding window, 0 for none; the longest sequence, n_ctx or with a window the model's context
     float     eps = 0;
     bool      keep = false, keep_picks = false;
@@ -37,7 +46,6 @@ struct decoder {
     gweight   tok_embd, out_norm, head, newline, separator;
 
     gbuf   rope;                 // [n_seq][head_dim / 2] (cos, sin)
-    gbuf   kc, vc;               // [n_layer][dec_rows(n_ctx)][n_embd], keys rotated; f32 or f16
     gbuf   hn, logits, id, slot1, ban;
     size_t ban_cap = 0;
 
@@ -48,10 +56,11 @@ struct decoder {
     gbuf   picks;                // keep_picks: sel of every layer, sel one of them
     gbuf   kf, vf;               // f16 cache: the keys and values of a prefill in f32, rounded once stored
 
-    uint32_t n_pos = 0;          // positions of the sequence
-    uint32_t n_ref = 0;          // the first of them keep their rows of the cache, the later ones share the rows after them as a ring
-    uint32_t n_end = 0;          // where the sequence ends
-    int32_t  pending = -1;       // chosen token that is not a position yet
+    gbuf             seq_logits, seq_ids, seq_slots, seq_ban;   // steps of several sequences
+    uint32_t         seq_cap = 0;
+    size_t           seq_ban_cap = 0;
+    uint32_t         seq_warm = 0;    // sequences of the latest step if it was of several
+    const dec_seq *  alone = nullptr; // the sequence of the latest step if dec_seqs_next had only this one
     bool     warm = false;       // a step ran since the last prefill
     bool     prof = false;
     double   prof_ms[DEC_T_COUNT] = {};
@@ -217,8 +226,9 @@ void dense_ffn(decoder * d, const layer_w & w, gbuf xn, gbuf r, gbuf y, uint32_t
     if (n == 1) {
         op_dec_ffn_in_step(d->ops, xn, w.up, w.gate, w.up, w.gate, d->sel, d->gt, c, w.n_ff, 0, 1);
     } else {
-        op_dec_linear(d->ops, xn, w.up, d->u, {}, n, c, w.n_ff);
-        op_dec_linear(d->ops, xn, w.gate, d->gt, {}, n, c, w.n_ff);
+        const gweight in[2] = { w.up, w.gate };
+        const gbuf out[2] = { d->u, d->gt };
+        op_dec_linears(d->ops, xn, in, out, 2, n, c, w.n_ff);
         op_dec_swiglu(d->ops, d->gt, d->u, d->gt, n, w.n_ff);
     }
     mark(d, DEC_T_FFN_IN);
@@ -522,7 +532,7 @@ void dec_close(decoder * d) {
     if (!d) return;
     gpu * g = d->g;
     for (gbuf b : d->scratch) gpu_free(g, b);
-    for (gbuf b : { d->rope, d->kc, d->vc, d->hn, d->logits, d->id, d->slot1, d->ban, d->ikc, d->kbar, d->pages }) gpu_free(g, b);
+    for (gbuf b : { d->rope, d->kc, d->vc, d->hn, d->logits, d->id, d->slot1, d->ban, d->ikc, d->kbar, d->pages, d->seq_logits, d->seq_ids, d->seq_slots, d->seq_ban }) gpu_free(g, b);
     dec_ops_close(d->ops);
     delete d;
 }
@@ -601,6 +611,137 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
     if (record) gpu_record_end(g);
     gpu_read(g, d->id, &d->pending, 4);
     return d->pending;
+}
+
+dec_seq * dec_seq_open(decoder * d) {
+    std::unique_ptr<dec_seq> s(new dec_seq);
+    const size_t bytes = (size_t) d->n_layer * dec_rows(d->n_ctx) * d->n_embd * (d->kv16 ? 2 : 4);
+    s->n_ctx = d->n_ctx;
+    s->kc = gpu_alloc(d->g, bytes);
+    s->vc = gpu_try_alloc(d->g, bytes);
+    if (!s->vc.id) { gpu_free(d->g, s->kc); throw gpu_error("not enough GPU memory for the cache of another sequence"); }
+    return s.release();
+}
+
+void dec_seq_close(decoder * d, dec_seq * s) {
+    if (!s) return;
+    gpu_free(d->g, s->kc);
+    gpu_free(d->g, s->vc);
+    if (d->alone == s) d->alone = nullptr;
+    delete s;
+}
+
+void dec_seq_swap(decoder * d, dec_seq * s) {
+    std::swap(static_cast<dec_seq &>(*d), *s);
+    d->warm = false;
+}
+
+uint32_t dec_seqs_max() { return DEC_SEQS; }
+gbuf     dec_seqs_logits(decoder * d) { return d->seq_logits; }
+
+namespace {
+
+// buffers of steps of n sequences, whose keys number n_keys at most
+void seqs_reserve(decoder * d, uint32_t n, uint32_t n_keys) {
+    gpu * g = d->g;
+    reserve(d, n);
+    op_dec_seqs_reserve(d->ops, n, n_keys);
+    if (n <= d->seq_cap) return;
+    for (gbuf b : { d->seq_logits, d->seq_ids, d->seq_slots }) gpu_free(g, b);
+    d->seq_cap = 0;
+    d->seq_logits = gpu_alloc(g, dec_rows(n) * d->n_vocab * 4);
+    d->seq_ids = gpu_alloc(g, n * 4);
+    d->seq_slots = gpu_alloc(g, n * 8);
+    d->seq_cap = n;
+}
+
+// layer() for a step: row i is the next position of sequence i
+void seqs_layer(decoder * d, uint32_t il, gbuf x, gbuf y, dec_seq * const * s, uint32_t n) {
+    const layer_w & w = d->layers[il];
+    const uint32_t c = d->n_embd;
+    op_dec_rmsnorm(d->ops, x, w.attn_norm, d->xn, n);
+    // k and v of the rows: in buffers of the feed-forward part, free here
+    const gweight in[3] = { w.q, w.k, w.v };
+    const gbuf out[3] = { d->q, d->down, d->sh };
+    op_dec_linears(d->ops, d->xn, in, out, 3, n, c, c);
+    mark(d, DEC_T_QKV);
+    dec_cache_at at[DEC_SEQS];
+    for (uint32_t i = 0; i < n; i++) {
+        const size_t layer = (size_t) il * dec_rows(s[i]->n_ctx) * c * (d->kv16 ? 2 : 4);
+        at[i] = { { s[i]->kc.id, s[i]->kc.offset + layer }, { s[i]->vc.id, s[i]->vc.offset + layer }, s[i]->n_pos, s[i]->n_ref,
+                  d->win ? s[i]->n_ref + d->win : UINT32_MAX, std::max(s[i]->n_ctx - s[i]->n_ref, 1u) };
+    }
+    op_dec_seqs_attn(d->ops, d->rope, d->q, d->down, d->sh, at, d->att, n, d->kv16);
+    mark(d, DEC_T_ATTN);
+    op_dec_linear(d->ops, d->att, w.o, d->x1, x, n, c, c);
+    mark(d, DEC_T_ATTN_OUT);
+    if (w.router.b.id) {
+        op_dec_norm_router(d->ops, d->x1, w.ffn_norm, d->xn, w.router, d->log, d->sel, d->wsel, n);
+        moe_routed(d, w, d->xn, d->x1, y, n);
+    } else {
+        op_dec_rmsnorm(d->ops, d->x1, w.ffn_norm, d->xn, n);
+        dense_ffn(d, w, d->xn, d->x1, y, n);
+    }
+}
+
+} // namespace
+
+void dec_seqs_next(decoder * d, dec_seq * const * s, uint32_t n, const dec_ban * ban, int32_t * id) {
+    gpu * g = d->g;
+    std::vector<dec_seq *> in;
+    std::vector<uint32_t> of, ban_end;
+    std::vector<int32_t> bans;
+    for (uint32_t i = 0; i < n; i++) {
+        id[i] = -1;
+        if (s[i]->pending < 0 || s[i]->n_pos == s[i]->n_end) continue;
+        in.push_back(s[i]);
+        of.push_back(i);
+        if (ban) bans.insert(bans.end(), ban[i].ids, ban[i].ids + ban[i].n);
+        ban_end.push_back((uint32_t) bans.size());
+    }
+    n = (uint32_t) in.size();
+    if (n == 0) return;
+    if (n == 1) {   // the step of one sequence, recorded as long as it is the same one
+        const bool warm = d->warm && d->alone == in[0];
+        dec_seq_swap(d, in[0]);
+        d->warm = warm;
+        id[of[0]] = dec_next(d, bans.data(), bans.size());
+        const bool ran = d->warm;
+        dec_seq_swap(d, in[0]);
+        d->warm = ran;
+        d->alone = in[0];
+        d->seq_warm = 0;
+        return;
+    }
+    uint32_t n_keys = 0;
+    for (const dec_seq * q : in) n_keys = std::max(n_keys, q->n_ctx);
+    seqs_reserve(d, n, n_keys);
+    if (bans.size() > d->seq_ban_cap) {
+        gpu_free(g, d->seq_ban);
+        d->seq_ban_cap = 0;
+        d->seq_ban = gpu_alloc(g, 2 * bans.size() * 4);
+        d->seq_ban_cap = 2 * bans.size();
+    }
+    if (bans.size()) gpu_write(g, d->seq_ban, bans.data(), bans.size() * 4);
+    std::vector<uint32_t> slots;
+    for (const dec_seq * q : in) { slots.push_back(SLOT_TOKEN); slots.push_back((uint32_t) q->pending); }
+    gpu_write(g, d->seq_slots, slots.data(), slots.size() * 4);
+    const bool record = n <= d->seq_warm && !d->prof;
+    if (record) gpu_record_begin(g);
+    op_dec_embed(d->ops, d->seq_slots, d->tok_embd, {}, {}, d->newline, d->separator, hidden(d, 0), n);
+    mark(d, DEC_T_EMBED);
+    for (uint32_t il = 0; il < d->n_layer; il++) seqs_layer(d, il, hidden(d, il), hidden(d, il + 1), in.data(), n);
+    op_dec_rmsnorm(d->ops, hidden(d, d->n_layer), d->out_norm, d->xn, n);
+    op_dec_linear(d->ops, d->xn, d->head, d->seq_logits, {}, n, d->n_embd, d->n_vocab);
+    mark(d, DEC_T_HEAD);
+    op_dec_seqs_argmax(d->ops, d->seq_logits, d->seq_ban, ban_end.data(), d->seq_ids, n, d->n_vocab);
+    mark(d, DEC_T_ARGMAX);
+    if (record) gpu_record_end(g);
+    std::vector<int32_t> got(n);
+    gpu_read(g, d->seq_ids, got.data(), n * 4);
+    for (uint32_t i = 0; i < n; i++) { in[i]->n_pos++; in[i]->pending = id[of[i]] = got[i]; }
+    d->warm = false;
+    d->seq_warm = std::max(n, record ? d->seq_warm : 0);
 }
 
 void dec_replace(decoder * d, int32_t token) { d->pending = token; }

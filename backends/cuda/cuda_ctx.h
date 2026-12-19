@@ -43,6 +43,8 @@ template <typename T = float> inline T * cuda_ptr(gpu * g, gbuf b) { return (T *
 // PDL (programmatic dependent launch, Hopper and newer): a kernel launched with pdl_launch starts while the kernel
 // before it ends, so its launch and set-up overlap that kernel's last blocks. It must call pdl_wait() before it
 // touches memory, which returns once the kernel before has finished. Order and results do not change.
+// What the kernel before wrote must not be read with __ldg or through a const __restrict__ pointer, which compiles to
+// the same load: it can return the bytes from before.
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");

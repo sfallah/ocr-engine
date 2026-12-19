@@ -57,6 +57,21 @@ bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles,
 // the lower id. The token becomes the next position. -1 if the sequence is at its end or every token is banned.
 int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned);
 
+// ---- several sequences. The decoder computes on one, its own; a dec_seq holds another that waits. Not for a model
+// with routed attention.
+struct dec_seq;
+dec_seq * dec_seq_open(decoder * d);                // empty, its cache as large as the decoder's
+void      dec_seq_close(decoder * d, dec_seq * s);
+void      dec_seq_swap(decoder * d, dec_seq * s);   // the decoder's sequence and s change places
+
+struct dec_ban { const int32_t * ids = nullptr; size_t n = 0; };   // sorted, as dec_next takes them
+
+// dec_next for n waiting sequences in one step, the same bits for each whatever the others are: id[i] follows s[i], -1
+// as dec_next's. Each has its first token (dec_next before the swap). ban none or n of them; n up to dec_seqs_max().
+void     dec_seqs_next(decoder * d, dec_seq * const * s, uint32_t n, const dec_ban * ban, int32_t * id);
+uint32_t dec_seqs_max();
+gbuf     dec_seqs_logits(decoder * d);   // [n][n_vocab] of that step if it had more than one sequence, for tests
+
 // ---- for tests
 
 // A prefill whose positions from n_ref on are generated ones, as teacher forcing computes them in one pass; the

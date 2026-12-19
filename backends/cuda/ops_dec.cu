@@ -44,7 +44,9 @@ constexpr uint32_t KB = 32;        // keys per block of the attention chains
 constexpr uint32_t NCH = 32;       // chains of the attention sums
 constexpr size_t   S_BUDGET = 512u << 20;   // bytes of scores per attention pass of a prefill
 constexpr uint32_t N_PART = 128;   // runs of the vocabulary in the greedy choice
-constexpr uint32_t TR = 32;        // rows of a tile of the routed matrix kernel; the groups of the experts are padded to it
+constexpr uint32_t FEW = 16;       // rows of one fragment of the tensor core: up to so many, the matrix kernels take tiles of 16
+// rows of a tile of the routed matrix kernel for n tokens; the groups of the experts are padded to it
+__host__ __device__ constexpr uint32_t tile_rows(uint32_t n) { return n <= FEW ? 16 : 32; }
 constexpr uint32_t NONE = 0xffffffffu;
 constexpr size_t   MIX_ROWS = 16384;   // rows of a feed-forward step of mixed types
 constexpr int PIECES = 3;         // bf16 pieces of an activation: with three, x = hi + mid + lo exactly
@@ -115,7 +117,7 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 constexpr int MV_KC = 64, MV_LD = MV_KC / 2 + 4;   // words per row of a stage: 16-byte reads of 8 rows hit distinct banks
 constexpr int MV_R = 16, MV_NJ = MV_R / 8;   // rows of a warp of the step kernels
 // xp: the pieces of x, xp[p][i] = the bf16 pair (2i, 2i + 1) of piece p, as split() cuts them (make_pieces).
-__device__ __forceinline__ void make_pieces(const float * __restrict__ x, uint32_t * __restrict__ xp, uint32_t n) {
+__device__ __forceinline__ void make_pieces(const float * x, uint32_t * __restrict__ xp, uint32_t n) {
     constexpr int U = 8;   // loads of a thread in flight: all of them before the first split
     const uint32_t n4 = n / 4, h = n / 2;
     for (uint32_t i0 = threadIdx.x; i0 < n4; i0 += U * blockDim.x) {
@@ -462,8 +464,11 @@ __global__ void __launch_bounds__(32) k_attn_in_step(const float * x, const floa
 // is stored. Per step of 16 inputs the pieces go lo to hi into a zeroed fragment, which is then added to the sum: the
 // order of warp_rows. routed: the rows of tile blockIdx.y take the matrix TILE[blockIdx.y] of the stack W; info[0] =
 // tiles in use. n_out % BN == 0, n_in % BK == 0.
+// matrices of one shape applied to the same rows: y[i] = x w[i]^T, blockIdx.z = i
+struct mm_mats { const void * w[3]; float * y[3]; };
+
 template <int BM, int BN, int WM, int WN, int NSB, int BK>
-__global__ void __launch_bounds__(WM * WN * 32) k_mm(const float * __restrict__ X, const uint16_t * __restrict__ W, float * __restrict__ Y, const float * __restrict__ R,
+__global__ void __launch_bounds__(WM * WN * 32) k_mm(const float * X, mm_mats a, const float * R,
                                                     uint32_t n, uint32_t n_in, uint32_t n_out, const uint32_t * tile, const uint32_t * info) {
     constexpr int NT = WM * WN * 32, LD = BK + 8;
     constexpr int TM = BM / WM, TN = BN / WN, MI = TM / 16, NJ = TN / 8;
@@ -472,10 +477,12 @@ __global__ void __launch_bounds__(WM * WN * 32) k_mm(const float * __restrict__ 
     extern __shared__ __align__(16) uint16_t smem_mm[];
     uint16_t (*As)[BM][LD] = (uint16_t (*)[BM][LD]) smem_mm;
     uint16_t (*Bs)[BN][LD] = (uint16_t (*)[BN][LD]) (smem_mm + PIECES * BM * LD);
+    if (tile) pdl_wait();   // else the weights do not depend on the kernel before
     if (info && blockIdx.y >= info[0]) return;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, wm = warp / WN, wn = warp % WN;
     const uint32_t m0 = blockIdx.y * BM, o0 = blockIdx.x * BN;
-    const uint16_t * w = W + (tile ? (size_t) tile[blockIdx.y] * n_out * n_in : 0) + (size_t) o0 * n_in;
+    float * Y = a.y[blockIdx.z];
+    const uint16_t * w = (const uint16_t *) a.w[blockIdx.z] + (tile ? (size_t) tile[blockIdx.y] * n_out * n_in : 0) + (size_t) o0 * n_in;
     const int nk = n_in / BK;
 
     float acc[MI][NJ][4];
@@ -501,7 +508,7 @@ __global__ void __launch_bounds__(WM * WN * 32) k_mm(const float * __restrict__ 
         for (int j = 0; j < A4; ++j) {
             const int f = tid + NT * j, r = f / (BK / 4), c = f % (BK / 4);
             const uint32_t gr = m0 + r;
-            ra[j] = gr < n ? __ldg((const float4 *) (X + (size_t) gr * n_in + kt * BK + c * 4)) : make_float4(0, 0, 0, 0);
+            ra[j] = gr < n ? *(const float4 *) (X + (size_t) gr * n_in + kt * BK + c * 4) : make_float4(0, 0, 0, 0);
         }
     };
     const auto sstore = [&]() {
@@ -517,6 +524,7 @@ __global__ void __launch_bounds__(WM * WN * 32) k_mm(const float * __restrict__ 
 
 #pragma unroll
     for (int st = 0; st < NSB - 1; ++st) issue(st);
+    if (!tile) pdl_wait();
     gload(0);
     for (int kt = 0; kt < nk; ++kt) {
         sstore();
@@ -577,12 +585,12 @@ __global__ void __launch_bounds__(WM * WN * 32) k_mm(const float * __restrict__ 
 }
 
 template <int BM, int BN, int WM, int WN, int NSB, int BK = 32>
-void launch_mm(cudaStream_t s, uint32_t blocks_y, const float * x, const uint16_t * w, float * y, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out,
+void launch_mm(gpu * g, uint32_t blocks_y, const float * x, const mm_mats & a, uint32_t mats, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out,
                const uint32_t * tile, const uint32_t * info) {
     constexpr size_t smem = (size_t) (PIECES * BM + NSB * BN) * (BK + 8) * 2;
     static bool attr = false;
     if (!attr) { CUDA_CHECK(cudaFuncSetAttribute(k_mm<BM, BN, WM, WN, NSB, BK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem)); attr = true; }
-    k_mm<BM, BN, WM, WN, NSB, BK><<<dim3(n_out / BN, blocks_y), WM * WN * 32, smem, s>>>(x, w, y, r, n, n_in, n_out, tile, info);
+    pdl_launch(g, k_mm<BM, BN, WM, WN, NSB, BK>, dim3(n_out / BN, blocks_y, mats), dim3(WM * WN * 32), smem, x, a, r, n, n_in, n_out, tile, info);
 }
 // ---- attention
 
@@ -608,12 +616,12 @@ __device__ __forceinline__ uint32_t key_slot(const attn_args & a, uint32_t i, ui
 // shared memory, a thread computes one score.
 // BMX[h][block] = the largest score of the block
 template <typename T>
-__global__ void k_scores_step(attn_args a, const float * __restrict__ Q, const T * __restrict__ K, float * __restrict__ S, float * __restrict__ BMX) {
-    pdl_wait();
+__device__ __forceinline__ void scores_step(const attn_args & a, const float * Q, const T * K, float * __restrict__ S, float * __restrict__ BMX,
+                                            uint32_t blk, uint32_t nb) {
     __shared__ float ks[32][129];
     __shared__ __align__(16) float qs[128];
     const uint32_t h = blockIdx.y, lane = threadIdx.x, i = a.pos0 + a.q0, nk = n_keys(a, i);
-    const uint32_t m0 = blockIdx.x * 32;
+    const uint32_t m0 = blk * 32;
     for (uint32_t d = lane; d < a.hd; d += 32) qs[d] = Q[(size_t) a.q0 * a.c + h * a.hd + d];
 #pragma unroll
     for (uint32_t r0 = 0; r0 < 32; r0 += 16) {
@@ -639,7 +647,13 @@ __global__ void k_scores_step(attn_args a, const float * __restrict__ Q, const T
     p = __fmul_rn(p, a.scale);
     if (m < nk) S[(size_t) h * a.ld + m] = p;
     const float mx = warp_max(m < nk ? p : -INFINITY);
-    if (lane == 0) BMX[h * gridDim.x + blockIdx.x] = mx;
+    if (lane == 0) BMX[h * nb + blk] = mx;
+}
+
+template <typename T>
+__global__ void k_scores_step(attn_args a, const float * Q, const T * K, float * __restrict__ S, float * __restrict__ BMX) {
+    pdl_wait();
+    scores_step(a, Q, K, S, BMX, blockIdx.x, gridDim.x);
 }
 
 // Prefill: S[q][h][j] = the score of key j for the query in row q0 + q, over tiles of 64 queries x 64 keys of a head;
@@ -700,9 +714,8 @@ __global__ void __launch_bounds__(256) k_scores_tile(attn_args a, const float * 
 // Decode step: P[h][chain][hd] = the chain of weight * value, DC[h][chain] = the chain of the weights, the weights
 // exp(score - the largest); a block a head and a chain, a lane 4 values.
 template <typename T>
-__global__ void k_mix_step(attn_args a, const float * __restrict__ S, const float * __restrict__ BMX, uint32_t nb, const T * __restrict__ V,
-                           float * __restrict__ P, float * __restrict__ DC) {
-    pdl_wait();
+__device__ __forceinline__ void mix_step(const attn_args & a, const float * S, const float * BMX, uint32_t nb, const T * V,
+                                         float * __restrict__ P, float * __restrict__ DC) {
     const uint32_t h = blockIdx.x, ch = blockIdx.y, lane = threadIdx.x, i = a.pos0 + a.q0;
     const uint32_t r1 = min(a.n_ref, i + 1), w0 = win_first(a, i);
     const float * s = S + (size_t) h * a.ld;
@@ -743,9 +756,15 @@ __global__ void k_mix_step(attn_args a, const float * __restrict__ S, const floa
     if (lane == 0) DC[h * NCH + ch] = den;
 }
 
-// Y[h] = (the chains added in order) / (the chains of the weights added in order)
-__global__ void k_mix_sum(attn_args a, const float * __restrict__ P, const float * __restrict__ DC, float * __restrict__ Y) {
+template <typename T>
+__global__ void k_mix_step(attn_args a, const float * S, const float * BMX, uint32_t nb, const T * V,
+                           float * __restrict__ P, float * __restrict__ DC) {
     pdl_wait();
+    mix_step(a, S, BMX, nb, V, P, DC);
+}
+
+// Y[h] = (the chains added in order) / (the chains of the weights added in order)
+__device__ __forceinline__ void mix_sum(const attn_args & a, const float * P, const float * DC, float * __restrict__ Y) {
     const uint32_t h = blockIdx.x, v = threadIdx.x;
     float tot = 0.0f, den = 0.0f;
     for (uint32_t ch = 0; ch < NCH; ch++) {
@@ -753,6 +772,53 @@ __global__ void k_mix_sum(attn_args a, const float * __restrict__ P, const float
         den = __fadd_rn(den, DC[h * NCH + ch]);
     }
     Y[(size_t) a.q0 * a.c + h * a.hd + v] = __fdiv_rn(tot, den);
+}
+
+__global__ void k_mix_sum(attn_args a, const float * P, const float * DC, float * __restrict__ Y) {
+    pdl_wait();
+    mix_sum(a, P, DC, Y);
+}
+
+// Decode step of several sequences, the query of sequence i in row i: the code of the step above over all of them
+struct seq_at {
+    const void * k, * v;
+    uint32_t     pos, n_ref, lim, ring;
+    uint32_t     b0, nb;   // its blocks of 32 keys in the launch
+};
+struct seqs_args {
+    attn_args a;           // what the sequences share
+    uint32_t  n;
+    seq_at    s[DEC_SEQS];
+};
+
+__device__ __forceinline__ attn_args args_of(const seqs_args & A, uint32_t i) {
+    attn_args a = A.a;
+    const seq_at & s = A.s[i];
+    a.q0 = i; a.pos0 = s.pos - i; a.n_ref = s.n_ref; a.lim = s.lim; a.ring = s.ring; a.ld = s.nb * 32;
+    return a;
+}
+
+template <typename T>
+__global__ void k_seqs_scores(seqs_args A, const float * Q, float * __restrict__ S, float * __restrict__ BMX) {
+    pdl_wait();
+    uint32_t i = 0;
+    while (i + 1 < A.n && blockIdx.x >= A.s[i + 1].b0) i++;
+    const seq_at & s = A.s[i];
+    scores_step(args_of(A, i), Q, (const T *) s.k, S + (size_t) s.b0 * A.a.n_head * 32, BMX + (size_t) s.b0 * A.a.n_head, blockIdx.x - s.b0, s.nb);
+}
+
+template <typename T>
+__global__ void k_seqs_mix(seqs_args A, const float * S, const float * BMX, float * __restrict__ P, float * __restrict__ DC) {
+    pdl_wait();
+    const uint32_t i = blockIdx.z, H = A.a.n_head;
+    const seq_at & s = A.s[i];
+    mix_step(args_of(A, i), S + (size_t) s.b0 * H * 32, BMX + (size_t) s.b0 * H, s.nb, (const T *) s.v, P + (size_t) i * H * NCH * A.a.hd, DC + (size_t) i * H * NCH);
+}
+
+__global__ void k_seqs_sum(seqs_args A, const float * P, const float * DC, float * __restrict__ Y) {
+    pdl_wait();
+    const uint32_t i = blockIdx.y, H = A.a.n_head;
+    mix_sum(args_of(A, i), P + (size_t) i * H * NCH * A.a.hd, DC + (size_t) i * H * NCH, Y);
 }
 
 // Prefill: Y[q][h] for a tile of 64 queries and the 128 values of a head; a thread 8 queries x 4 values. The weights
@@ -872,7 +938,33 @@ __global__ void k_rope(const float2 * tab, float * A, float * B, uint32_t n_embd
     }
 }
 
+// rows i of Q and K rotated for the position of sequence i as k_rope does, K and V then stored in its cache; a block a row
+template <typename T>
+__global__ void k_seqs_rope(seqs_args A, const float2 * tab, float * Q, float * K, const float * V) {
+    pdl_wait();
+    const uint32_t i = blockIdx.x, c = A.a.c, hd = A.a.hd, pairs = hd / 2;
+    const seq_at & s = A.s[i];
+    const size_t row = (size_t) (s.pos < s.n_ref ? s.pos : s.n_ref + (s.pos - s.n_ref) % s.ring) * c;
+    T * KC = (T *) s.k + row, * VC = (T *) s.v + row;
+    Q += (size_t) i * c; K += (size_t) i * c; V += (size_t) i * c;
+    for (uint32_t p = threadIdx.x; p < c / 2; p += blockDim.x) {
+        const uint32_t j = p % pairs, at = p / pairs * hd + j;
+        const float2 cs = tab[(size_t) s.pos * pairs + j];
+        float * X[2] = { Q, K };
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+            float * x = X[t] + at;
+            const float x1 = x[0], x2 = x[pairs];
+            x[0] = __fsub_rn(__fmul_rn(x1, cs.x), __fmul_rn(x2, cs.y));
+            x[pairs] = __fadd_rn(__fmul_rn(x2, cs.x), __fmul_rn(x1, cs.y));
+        }
+        st1(KC + at, K[at]); st1(KC + at + pairs, K[at + pairs]);
+        st1(VC + at, V[at]); st1(VC + at + pairs, V[at + pairs]);
+    }
+}
+
 __global__ void k_swiglu(const float4 * G, const float4 * U, float4 * Y, size_t total4, const uint32_t * info, uint32_t c4) {
+    pdl_wait();
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total4 || (info && i / c4 >= info[1])) return;
     const float4 g = G[i], u = U[i];
@@ -995,7 +1087,7 @@ __device__ void topk_warp(const float * L, uint32_t * SEL, float * WSEL, uint32_
 // lane l takes the c / 32 values from l c / 32 on, the lanes are added by a butterfly. With gamma it norms x first
 // (and writes xn), else reads xn = x. The last block of a token to finish picks its experts (topk_warp); done counts
 // the blocks of a token and is left at 0.
-__global__ void __launch_bounds__(256) k_router(const float * __restrict__ X, const float * __restrict__ gamma, float eps, float * __restrict__ XN,
+__global__ void __launch_bounds__(256) k_router(const float * X, const float * __restrict__ gamma, float eps, float * __restrict__ XN,
                                                 const float * __restrict__ W, float * __restrict__ L, uint32_t * SEL, float * WSEL, uint32_t * done,
                                                 uint32_t c, uint32_t n_expert, uint32_t n_used) {
     extern __shared__ __align__(16) float xs[];
@@ -1054,6 +1146,7 @@ __device__ __forceinline__ uint32_t selected(const uint32_t * SEL, uint32_t t, u
 
 // CNT[e] = tokens that picked expert e; a block per expert
 __global__ void k_expert_count(const uint32_t * SEL, uint32_t * CNT, uint32_t n_tok, uint32_t n_used) {
+    pdl_wait();
     __shared__ uint32_t part[256];
     uint32_t n = 0;
     for (uint32_t t = threadIdx.x; t < n_tok; t += blockDim.x) n += selected(SEL, t, n_used, blockIdx.x) < n_used;
@@ -1070,7 +1163,9 @@ __global__ void k_expert_count(const uint32_t * SEL, uint32_t * CNT, uint32_t n_
 // TILE[tile] = the expert of a tile, INFO = { tiles, rows } in use. A block per expert, its tokens in order.
 __global__ void k_expert_rows(const uint32_t * SEL, const uint32_t * CNT, uint32_t * ROW, uint32_t * SRC, uint32_t * TILE, uint32_t * INFO,
                               uint32_t n_tok, uint32_t n_used, uint32_t n_expert) {
+    pdl_wait();
     __shared__ uint32_t part[256];
+    const uint32_t TR = tile_rows(n_tok);
     const uint32_t e = blockIdx.x, tid = threadIdx.x, per = (n_tok + blockDim.x - 1) / blockDim.x;
     const uint32_t t_begin = min(tid * per, n_tok), t_end = min(t_begin + per, n_tok);
     uint32_t tile0 = 0;
@@ -1098,6 +1193,7 @@ __global__ void k_expert_rows(const uint32_t * SEL, const uint32_t * CNT, uint32
 }
 
 __global__ void k_gather(const float4 * XN, const uint32_t * SRC, const uint32_t * INFO, float4 * XG, uint32_t c4) {
+    pdl_wait();
     const uint32_t row = blockIdx.x;
     if (row >= INFO[1]) return;
     const uint32_t src = SRC[row];
@@ -1106,6 +1202,7 @@ __global__ void k_gather(const float4 * XN, const uint32_t * SRC, const uint32_t
 
 // Y[t] = (R[t] +) sum over the selections in rank order of WSEL * DOWN[ROW] (+ SH[t])
 __global__ void k_mix(const float * DOWN, const uint32_t * ROW, const float * WSEL, const float * SH, const float * R, float * Y, uint32_t c, uint32_t n_used) {
+    pdl_wait();
     const uint32_t t = blockIdx.x;
     for (uint32_t i = threadIdx.x; i < c; i += blockDim.x) {
         float m = 0.0f;
@@ -1150,8 +1247,26 @@ __global__ void k_argmax_part(const float * logits, const uint32_t * ban, float 
     if (threadIdx.x == 0) { PV[blockIdx.x] = bv; PI[blockIdx.x] = bi; }
 }
 
+struct bans_at { uint32_t end[DEC_SEQS]; };
+
+// k_argmax_part and k_argmax_final for the logits of several sequences
+__global__ void k_seqs_argmax_part(const float * logits, const uint32_t * ban, bans_at b, float * PV, uint32_t * PI, uint32_t n) {
+    pdl_wait();
+    const uint32_t s = blockIdx.y, b0 = s ? b.end[s - 1] : 0, per = (n + N_PART - 1) / N_PART, i0 = blockIdx.x * per, i1 = min(i0 + per, n);
+    logits += (size_t) s * n;
+    float bv = -INFINITY;
+    uint32_t bi = NONE;
+    for (uint32_t i = i0 + threadIdx.x; i < i1; i += 32) {
+        const float v = logits[i];
+        if ((bi == NONE || v > bv) && !is_banned(ban + b0, b.end[s] - b0, i)) { bv = v; bi = i; }
+    }
+    warp_best(bv, bi);
+    if (threadIdx.x == 0) { PV[s * N_PART + blockIdx.x] = bv; PI[s * N_PART + blockIdx.x] = bi; }
+}
+
 __global__ void k_argmax_final(const float * PV, const uint32_t * PI, uint32_t * id) {
     pdl_wait();
+    PV += blockIdx.x * N_PART; PI += blockIdx.x * N_PART; id += blockIdx.x;
     float bv = -INFINITY;
     uint32_t bi = NONE;
     for (uint32_t p = threadIdx.x; p < N_PART; p += 32) {
@@ -1176,6 +1291,8 @@ struct dec_ops {
     gbuf     dash_s, dash_kp;   // routed attention: scores and key positions of a pass
     gbuf     sums;              // quantized weights: k_group_sums of a prefill
     size_t   sums_cap = 0;
+    gbuf     seq_s, seq_b, seq_p, seq_d, seq_pv, seq_pi;   // steps of several sequences: scores, their maxima, chains, greedy choice
+    uint32_t seq_n = 0, seq_keys = 0;
     gbuf     mix_u, mix_k, mix_v;   // of a decode step of a layer that mixes types: the up rows, f32 keys and values
 };
 
@@ -1195,8 +1312,8 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
     o->part_v = gpu_alloc(g, N_PART * 4);
     o->part_i = gpu_alloc(g, N_PART * 4);
     o->dots = gpu_alloc(g, (size_t) (dims.n_used + 1) * dims.n_embd * 4);
-    o->done = gpu_alloc(g, 4);
-    CUDA_CHECK(cudaMemsetAsync(cuda_ptr(g, o->done), 0, 4, g->stream));
+    o->done = gpu_alloc(g, FEW * 4);
+    CUDA_CHECK(cudaMemsetAsync(cuda_ptr(g, o->done), 0, FEW * 4, g->stream));
     o->mix_u = gpu_alloc(g, MIX_ROWS * 4);
     o->mix_k = gpu_alloc(g, (size_t) dims.n_embd * 4);
     o->mix_v = gpu_alloc(g, (size_t) dims.n_embd * 4);
@@ -1205,7 +1322,7 @@ dec_ops * dec_ops_open(gpu * g, const dec_dims & dims) {
 
 void dec_ops_close(dec_ops * o) {
     if (!o) return;
-    for (gbuf b : { o->scores, o->den, o->part, o->cnt, o->info, o->part_v, o->part_i, o->dots, o->row, o->src, o->tile, o->done, o->dash_s, o->dash_kp, o->sums, o->mix_u, o->mix_k, o->mix_v }) gpu_free(o->g, b);
+    for (gbuf b : { o->scores, o->den, o->part, o->cnt, o->info, o->part_v, o->part_i, o->dots, o->row, o->src, o->tile, o->done, o->dash_s, o->dash_kp, o->sums, o->mix_u, o->mix_k, o->mix_v, o->seq_s, o->seq_b, o->seq_p, o->seq_d, o->seq_pv, o->seq_pi }) gpu_free(o->g, b);
     delete o;
 }
 
@@ -1217,6 +1334,8 @@ static size_t prefill_scores(uint32_t H, uint32_t n, uint32_t & qb) {
 }
 
 size_t dec_grouped_rows(const dec_ops * o, uint32_t n) {
+    const uint32_t TR = tile_rows(n);
+    if (TR == FEW) return (size_t) std::min(n * o->dm.n_used, o->dm.n_expert) * TR;   // a tile an expert
     const size_t r = (size_t) n * o->dm.n_used + (TR - 1) * o->dm.n_expert;
     return (r + TR - 1) / TR * TR;
 }
@@ -1236,7 +1355,7 @@ void dec_ops_reserve(dec_ops * o, uint32_t n) {
     const size_t grouped = dec_grouped_rows(o, n);
     o->row = gpu_alloc(o->g, (size_t) n * o->dm.n_used * 4);
     o->src = gpu_alloc(o->g, grouped * 4);
-    o->tile = gpu_alloc(o->g, grouped / TR * 4);
+    o->tile = gpu_alloc(o->g, grouped / 16 * 4);
     o->cap = n;
 }
 
@@ -1269,13 +1388,13 @@ static void gemv(gpu * g, gbuf x, const gemv_args & a, uint32_t mats, const floa
     CUDA_LAUNCHED();
 }
 
-static void gemm(gpu * g, const float * x, const uint16_t * w, float * y, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out, bool routed,
-                 const uint32_t * tile, const uint32_t * info) {
+static void gemm(gpu * g, const float * x, const mm_mats & a, uint32_t mats, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out, bool routed,
+                 const uint32_t * tile, const uint32_t * info, uint32_t tr = 0) {
     require(n_in % 32 == 0 && n_out % 64 == 0, "a matrix shape the kernels do not take");
-    cudaStream_t s = cuda_stream(g);
-    if (routed) launch_mm<TR, 64, 1, 4, 3, 64>(s, n / TR, x, w, y, r, n, n_in, n_out, tile, info);
-    else if (n >= 1024 && n_out % 128 == 0) launch_mm<128, 128, 2, 4, 3>(s, (n + 127) / 128, x, w, y, r, n, n_in, n_out, nullptr, nullptr);
-    else launch_mm<64, 64, 2, 2, 4>(s, (n + 63) / 64, x, w, y, r, n, n_in, n_out, nullptr, nullptr);
+    if (routed && tr == 32) launch_mm<32, 64, 1, 4, 3, 64>(g, n / 32, x, a, mats, r, n, n_in, n_out, tile, info);
+    else if (routed || n <= FEW) launch_mm<16, 64, 1, 4, 3, 64>(g, (n + 15) / 16, x, a, mats, r, n, n_in, n_out, tile, info);
+    else if (n >= 1024 && n_out % 128 == 0) launch_mm<128, 128, 2, 4, 3>(g, (n + 127) / 128, x, a, mats, r, n, n_in, n_out, nullptr, nullptr);
+    else launch_mm<64, 64, 2, 2, 4>(g, (n + 63) / 64, x, a, mats, r, n, n_in, n_out, nullptr, nullptr);
     CUDA_LAUNCHED();
 }
 
@@ -1289,7 +1408,7 @@ static const float * group_sums(dec_ops * o, gbuf x, uint32_t type, uint32_t n, 
         o->sums = gpu_alloc(g, total * 4);
         o->sums_cap = total;
     }
-    k_group_sums<<<(unsigned) ((total + 255) / 256), 256, 0, cuda_stream(g)>>>(cuda_ptr(g, x), cuda_ptr(g, o->sums), total, n_in / 32, info);
+    pdl_launch(g, k_group_sums, dim3((unsigned) ((total + 255) / 256)), dim3(256), 0, cuda_ptr(g, x), cuda_ptr(g, o->sums), total, n_in / 32, info);
     CUDA_LAUNCHED();
     return cuda_ptr(g, o->sums);
 }
@@ -1308,31 +1427,51 @@ static void dots_step(gpu * g, const float * x, uint32_t x_stride, gweight w, co
     CUDA_LAUNCHED();
 }
 
-static void q_linear(dec_ops * o, gbuf x, const float * gamma, gweight w, gbuf y, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out) {
+static void q_linear_step(dec_ops * o, gbuf x, const float * gamma, gweight w, gbuf y, const float * r, uint32_t n_in, uint32_t n_out) {
     gpu * g = o->g;
-    const uint8_t * wp = cuda_ptr<uint8_t>(g, w.b);
-    if (n == 1) {
-        q_step_args a = {};
-        a.x = cuda_ptr(g, x); a.n_out = n_out; a.gamma = gamma; a.eps = o->dm.eps; a.w = wp; a.y = cuda_ptr(g, y); a.r = r;
-        with_quant(w.type, [&](auto q) { launch_q_step<decltype(q)>(g, a, n_in, 1); });
-        return;
+    q_step_args a = {};
+    a.x = cuda_ptr(g, x); a.n_out = n_out; a.gamma = gamma; a.eps = o->dm.eps; a.w = cuda_ptr<uint8_t>(g, w.b); a.y = cuda_ptr(g, y); a.r = r;
+    with_quant(w.type, [&](auto q) { launch_q_step<decltype(q)>(g, a, n_in, 1); });
+}
+
+// y[i] = (r +) x w[i]^T for m matrices, those of one type in one launch; n > 1 rows, or with tr the grouped rows of the
+// routed experts in tiles of tr
+static void linears(dec_ops * o, gbuf x, const gweight * w, const gbuf * y, uint32_t m, const float * r, uint32_t n, uint32_t n_in, uint32_t n_out, uint32_t tr = 0) {
+    gpu * g = o->g;
+    const uint32_t * tile = tr ? cuda_ptr<uint32_t>(g, o->tile) : nullptr, * info = tr ? cuda_ptr<uint32_t>(g, o->info) : nullptr;
+    const float * xp = cuda_ptr(g, x), * sums = nullptr;
+    bool done[3] = {};
+    for (uint32_t i = 0; i < m; i++) {
+        if (done[i]) continue;
+        mm_mats a = {};
+        uint32_t k = 0;
+        for (uint32_t j = i; j < m; j++)
+            if (w[j].type == w[i].type) { a.w[k] = cuda_ptr<void>(g, w[j].b); a.y[k++] = cuda_ptr(g, y[j]); done[j] = true; }
+        if (w[i].type == TENSOR_BF16) { gemm(g, xp, a, k, r, n, n_in, n_out, tr != 0, tile, info, tr); continue; }
+        if (!sums) sums = group_sums(o, x, w[i].type, n, n_in, info);
+        with_quant(w[i].type, [&](auto q) {
+            using Q = decltype(q);
+            if (tr == 32) launch_q_mm<Q, 32, 64, 1, 4, 2>(g, xp, sums, a, k, r, n, n_in, n_out, tile, info);
+            else if (tr) launch_q_mm<Q, 16, 64, 1, 4, 2>(g, xp, sums, a, k, r, n, n_in, n_out, tile, info);
+            else if (n <= FEW) launch_q_mm<Q, 16, 16, 1, 2, 2>(g, xp, sums, a, k, r, n, n_in, n_out, tile, info);   // enough blocks for every SM
+            else launch_q_mm<Q, 64, 64, 2, 2, 2>(g, xp, sums, a, k, r, n, n_in, n_out, tile, info);
+        });
     }
-    const float * xg = group_sums(o, x, w.type, n, n_in, nullptr);
-    with_quant(w.type, [&](auto q) { launch_q_mm<decltype(q), 64, 64, 2, 2, 2>(g, cuda_ptr(g, x), xg, wp, cuda_ptr(g, y), r, n, n_in, n_out, nullptr, nullptr); });
 }
 
 void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, uint32_t n_in, uint32_t n_out) {
     gpu * g = o->g;
-    if (w.type != TENSOR_BF16) { q_linear(o, x, nullptr, w, y, r.id ? cuda_ptr(g, r) : nullptr, n, n_in, n_out); return; }
     const float * rp = r.id ? cuda_ptr(g, r) : nullptr;
-    if (n == 1) {
-        gemv_args a = {};
-        a.w[0] = cuda_ptr<uint16_t>(g, w.b);
-        a.y[0] = cuda_ptr(g, y);
-        gemv(g, x, a, 1, rp, n_in, n_out);
-    } else {
-        gemm(g, cuda_ptr(g, x), cuda_ptr<uint16_t>(g, w.b), cuda_ptr(g, y), rp, n, n_in, n_out, false, nullptr, nullptr);
-    }
+    if (n > 1) { linears(o, x, &w, &y, 1, rp, n, n_in, n_out); return; }
+    if (w.type != TENSOR_BF16) { q_linear_step(o, x, nullptr, w, y, rp, n_in, n_out); return; }
+    gemv_args a = {};
+    a.w[0] = cuda_ptr<uint16_t>(g, w.b);
+    a.y[0] = cuda_ptr(g, y);
+    gemv(g, x, a, 1, rp, n_in, n_out);
+}
+
+void op_dec_linears(dec_ops * o, gbuf x, const gweight * w, const gbuf * y, uint32_t m, uint32_t n, uint32_t n_in, uint32_t n_out) {
+    linears(o, x, w, y, m, nullptr, n, n_in, n_out);
 }
 
 // KC, VC = K, V rounded to f16; K, V the rounded values
@@ -1414,7 +1553,7 @@ void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, gweight wq
 
 void op_dec_norm_linear_step(dec_ops * o, gbuf x, gweight gamma, gbuf, gweight w, gbuf y, uint32_t n_out) {
     gpu * g = o->g;
-    if (w.type != TENSOR_BF16) { q_linear(o, x, cuda_ptr(g, gamma.b), w, y, nullptr, 1, o->dm.n_embd, n_out); return; }
+    if (w.type != TENSOR_BF16) { q_linear_step(o, x, cuda_ptr(g, gamma.b), w, y, nullptr, o->dm.n_embd, n_out); return; }
     gemv_args a = {};
     a.w[0] = cuda_ptr<uint16_t>(g, w.b);
     a.y[0] = cuda_ptr(g, y);
@@ -1485,10 +1624,62 @@ void op_dec_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32
     }
 }
 
+void op_dec_seqs_reserve(dec_ops * o, uint32_t n, uint32_t n_keys) {
+    if (n <= o->seq_n && n_keys <= o->seq_keys) return;
+    gpu * g = o->g;
+    n = std::max(n, o->seq_n); n_keys = std::max(n_keys, o->seq_keys);
+    for (gbuf b : { o->seq_s, o->seq_b, o->seq_p, o->seq_d, o->seq_pv, o->seq_pi }) gpu_free(g, b);
+    const size_t H = o->dm.n_head, blocks = (size_t) n * ((n_keys + 31) / 32);
+    o->seq_s = gpu_alloc(g, blocks * H * 32 * 4);
+    o->seq_b = gpu_alloc(g, blocks * H * 4);
+    o->seq_p = gpu_alloc(g, (size_t) n * NCH * o->dm.n_embd * 4);
+    o->seq_d = gpu_alloc(g, (size_t) n * NCH * H * 4);
+    o->seq_pv = gpu_alloc(g, (size_t) n * N_PART * 4);
+    o->seq_pi = gpu_alloc(g, (size_t) n * N_PART * 4);
+    o->seq_n = n; o->seq_keys = n_keys;
+}
+
+void op_dec_seqs_attn(dec_ops * o, gbuf tab, gbuf q, gbuf k, gbuf v, const dec_cache_at * at, gbuf y, uint32_t n, bool kv16) {
+    gpu * g = o->g;
+    const uint32_t H = o->dm.n_head, hd = o->dm.n_embd / H;
+    require(n <= o->seq_n, "more sequences than reserved");
+    seqs_args A = {};
+    A.a.c = o->dm.n_embd; A.a.n_head = H; A.a.hd = hd; A.a.nq = 1;
+    A.a.scale = (float) (1.0 / std::sqrt((double) hd));
+    A.n = n;
+    uint32_t blocks = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t nk = std::min(at[i].pos + 1, at[i].lim), nb = (nk + 31) / 32;
+        require(nk <= o->seq_keys, "more keys than reserved");
+        A.s[i] = { cuda_ptr<void>(g, at[i].k), cuda_ptr<void>(g, at[i].v), at[i].pos, at[i].n_ref, at[i].lim, at[i].ring, blocks, nb };
+        blocks += nb;
+    }
+    float * S = cuda_ptr(g, o->seq_s), * B = cuda_ptr(g, o->seq_b), * P = cuda_ptr(g, o->seq_p), * D = cuda_ptr(g, o->seq_d);
+    const auto run = [&](auto t) {
+        using T = decltype(t);
+        pdl_launch(g, k_seqs_rope<T>, dim3(n), dim3(128), 0, A, cuda_ptr<float2>(g, tab), cuda_ptr(g, q), cuda_ptr(g, k), cuda_ptr(g, v));
+        pdl_launch(g, k_seqs_scores<T>, dim3(blocks, H), dim3(32), 0, A, cuda_ptr(g, q), S, B);
+        pdl_launch(g, k_seqs_mix<T>, dim3(H, NCH, n), dim3(32), 0, A, S, B, P, D);
+    };
+    if (kv16) run(__half{}); else run(0.0f);
+    pdl_launch(g, k_seqs_sum, dim3(H, n), dim3(hd), 0, A, P, D, cuda_ptr(g, y));
+    CUDA_LAUNCHED();
+}
+
+void op_dec_seqs_argmax(dec_ops * o, gbuf logits, gbuf ban, const uint32_t * ban_end, gbuf id, uint32_t n, uint32_t n_vocab) {
+    gpu * g = o->g;
+    require(n <= o->seq_n, "more sequences than reserved");
+    bans_at b = {};
+    std::copy(ban_end, ban_end + n, b.end);
+    pdl_launch(g, k_seqs_argmax_part, dim3(N_PART, n), dim3(32), 0, cuda_ptr(g, logits), cuda_ptr<uint32_t>(g, ban), b, cuda_ptr(g, o->seq_pv), cuda_ptr<uint32_t>(g, o->seq_pi), n_vocab);
+    pdl_launch(g, k_argmax_final, dim3(n), dim3(32), 0, cuda_ptr(g, o->seq_pv), cuda_ptr<uint32_t>(g, o->seq_pi), cuda_ptr<uint32_t>(g, id));
+    CUDA_LAUNCHED();
+}
+
 void op_dec_swiglu(dec_ops * o, gbuf gt, gbuf u, gbuf y, size_t rows, uint32_t c) {
     gpu * g = o->g;
     const size_t total4 = rows * c / 4;
-    k_swiglu<<<(unsigned) ((total4 + 255) / 256), 256, 0, cuda_stream(g)>>>(cuda_ptr<float4>(g, gt), cuda_ptr<float4>(g, u), cuda_ptr<float4>(g, y), total4, nullptr, c / 4);
+    pdl_launch(g, k_swiglu, dim3((unsigned) ((total4 + 255) / 256)), dim3(256), 0, cuda_ptr<float4>(g, gt), cuda_ptr<float4>(g, u), cuda_ptr<float4>(g, y), total4, nullptr, c / 4);
     CUDA_LAUNCHED();
 }
 
@@ -1505,7 +1696,7 @@ static void q_ffn_in_step(dec_ops * o, gbuf x, gweight wu, gweight wg, const uin
     dots_step(g, cuda_ptr(g, x), 0, wu, sel, u, n_in, rows, slots);
     dots_step(g, cuda_ptr(g, x), 0, wg, sel, a, n_in, rows, slots);
     const size_t total4 = (size_t) slots * rows / 4;
-    k_swiglu<<<(unsigned) ((total4 + 255) / 256), 256, 0, cuda_stream(g)>>>((const float4 *) a, (const float4 *) u, (float4 *) a, total4, nullptr, rows / 4);
+    pdl_launch(g, k_swiglu, dim3((unsigned) ((total4 + 255) / 256)), dim3(256), 0, (const float4 *) a, (const float4 *) u, (float4 *) a, total4, nullptr, rows / 4);
     CUDA_LAUNCHED();
 }
 
@@ -1544,8 +1735,8 @@ static void router(dec_ops * o, gbuf x, const float * gamma, gbuf xn, gweight w,
     gpu * g = o->g;
     require(w.type == TENSOR_F32 && o->dm.n_embd % 128 == 0 && o->dm.n_embd <= 2048, "an f32 router");
     // one token: 2 experts a block, for many blocks; a prefill: a block a token, its 8 warps over the experts
-    const uint32_t blocks = n == 1 ? o->dm.n_expert / 2 : 1;
-    pdl_launch(g, k_router, dim3(blocks, n), dim3(n == 1 ? 64 : 256), o->dm.n_embd * 4, cuda_ptr(g, x), gamma, o->dm.eps, xn.id ? cuda_ptr(g, xn) : nullptr,
+    const uint32_t blocks = n <= FEW ? o->dm.n_expert / 2 : 1;
+    pdl_launch(g, k_router, dim3(blocks, n), dim3(n <= FEW ? 64 : 256), o->dm.n_embd * 4, cuda_ptr(g, x), gamma, o->dm.eps, xn.id ? cuda_ptr(g, xn) : nullptr,
                                                                                    cuda_ptr(g, w.b), cuda_ptr(g, logits), cuda_ptr<uint32_t>(g, sel), cuda_ptr(g, wsel),
                                                                                    cuda_ptr<uint32_t>(g, o->done), o->dm.n_embd, o->dm.n_expert, o->dm.n_used);
     CUDA_LAUNCHED();
@@ -1559,42 +1750,33 @@ void op_dec_norm_router(dec_ops * o, gbuf x, gweight gamma, gbuf xn, gweight w, 
 
 void op_dec_group(dec_ops * o, gbuf xn, gbuf sel, gbuf xg, uint32_t n) {
     gpu * g = o->g;
-    cudaStream_t s = cuda_stream(g);
     const uint32_t c = o->dm.n_embd;
-    k_expert_count<<<o->dm.n_expert, 256, 0, s>>>(cuda_ptr<uint32_t>(g, sel), cuda_ptr<uint32_t>(g, o->cnt), n, o->dm.n_used);
-    k_expert_rows<<<o->dm.n_expert, 256, 0, s>>>(cuda_ptr<uint32_t>(g, sel), cuda_ptr<uint32_t>(g, o->cnt), cuda_ptr<uint32_t>(g, o->row), cuda_ptr<uint32_t>(g, o->src),
+    pdl_launch(g, k_expert_count, dim3(o->dm.n_expert), dim3(256), 0, cuda_ptr<uint32_t>(g, sel), cuda_ptr<uint32_t>(g, o->cnt), n, o->dm.n_used);
+    pdl_launch(g, k_expert_rows, dim3(o->dm.n_expert), dim3(256), 0, cuda_ptr<uint32_t>(g, sel), cuda_ptr<uint32_t>(g, o->cnt), cuda_ptr<uint32_t>(g, o->row), cuda_ptr<uint32_t>(g, o->src),
                                                  cuda_ptr<uint32_t>(g, o->tile), cuda_ptr<uint32_t>(g, o->info), n, o->dm.n_used, o->dm.n_expert);
-    k_gather<<<(unsigned) dec_grouped_rows(o, n), std::min(c / 4, 256u), 0, s>>>(cuda_ptr<float4>(g, xn), cuda_ptr<uint32_t>(g, o->src), cuda_ptr<uint32_t>(g, o->info),
+    pdl_launch(g, k_gather, dim3((unsigned) dec_grouped_rows(o, n)), dim3(std::min(c / 4, 256u)), 0, cuda_ptr<float4>(g, xn), cuda_ptr<uint32_t>(g, o->src), cuda_ptr<uint32_t>(g, o->info),
                                                                                 cuda_ptr<float4>(g, xg), c / 4);
     CUDA_LAUNCHED();
 }
 
-static void routed_mm(dec_ops * o, gbuf x, gweight w, gbuf y, uint32_t rows, uint32_t n_in, uint32_t n_out, const float * xg) {
-    gpu * g = o->g;
-    const uint32_t * tile = cuda_ptr<uint32_t>(g, o->tile), * info = cuda_ptr<uint32_t>(g, o->info);
-    if (w.type == TENSOR_BF16) gemm(g, cuda_ptr(g, x), cuda_ptr<uint16_t>(g, w.b), cuda_ptr(g, y), nullptr, rows, n_in, n_out, true, tile, info);
-    else with_quant(w.type, [&](auto q) { launch_q_mm<decltype(q), TR, 64, 1, 4, 2>(g, cuda_ptr(g, x), xg, cuda_ptr<uint8_t>(g, w.b), cuda_ptr(g, y), nullptr, rows, n_in, n_out, tile, info); });
-}
-
 void op_dec_routed_in(dec_ops * o, gbuf xg, gweight up_e, gweight gate_e, gbuf u, gbuf a, uint32_t n) {
     gpu * g = o->g;
-    const uint32_t c = o->dm.n_embd, f = o->dm.n_ff_exp, rows = (uint32_t) dec_grouped_rows(o, n);
-    const uint32_t * info = cuda_ptr<uint32_t>(g, o->info);
-    const float * su = group_sums(o, xg, up_e.type, rows, c, info), * sg = su ? su : group_sums(o, xg, gate_e.type, rows, c, info);
-    routed_mm(o, xg, up_e, u, rows, c, f, su);
-    routed_mm(o, xg, gate_e, a, rows, c, f, sg);
+    const uint32_t f = o->dm.n_ff_exp, rows = (uint32_t) dec_grouped_rows(o, n);
+    const gweight w[2] = { up_e, gate_e };
+    const gbuf y[2] = { u, a };
+    linears(o, xg, w, y, 2, nullptr, rows, o->dm.n_embd, f, tile_rows(n));
     const size_t total4 = (size_t) rows * f / 4;
-    k_swiglu<<<(unsigned) ((total4 + 255) / 256), 256, 0, cuda_stream(g)>>>(cuda_ptr<float4>(g, a), cuda_ptr<float4>(g, u), cuda_ptr<float4>(g, a), total4, info, f / 4);
+    pdl_launch(g, k_swiglu, dim3((unsigned) ((total4 + 255) / 256)), dim3(256), 0, cuda_ptr<float4>(g, a), cuda_ptr<float4>(g, u), cuda_ptr<float4>(g, a), total4,
+               cuda_ptr<uint32_t>(g, o->info), f / 4);
     CUDA_LAUNCHED();
 }
 
 void op_dec_routed_out(dec_ops * o, gbuf a, gweight down_e, gbuf down, uint32_t n) {
-    const uint32_t rows = (uint32_t) dec_grouped_rows(o, n), f = o->dm.n_ff_exp;
-    routed_mm(o, a, down_e, down, rows, f, o->dm.n_embd, group_sums(o, a, down_e.type, rows, f, cuda_ptr<uint32_t>(o->g, o->info)));
+    linears(o, a, &down_e, &down, 1, nullptr, (uint32_t) dec_grouped_rows(o, n), o->dm.n_ff_exp, o->dm.n_embd, tile_rows(n));
 }
 void op_dec_mix(dec_ops * o, gbuf down, gbuf wsel, gbuf sh, gbuf r, gbuf y, uint32_t n) {
     gpu * g = o->g;
-    k_mix<<<n, 256, 0, cuda_stream(g)>>>(cuda_ptr(g, down), cuda_ptr<uint32_t>(g, o->row), cuda_ptr(g, wsel), sh.id ? cuda_ptr(g, sh) : nullptr,
+    pdl_launch(g, k_mix, dim3(n), dim3(256), 0, cuda_ptr(g, down), cuda_ptr<uint32_t>(g, o->row), cuda_ptr(g, wsel), sh.id ? cuda_ptr(g, sh) : nullptr,
                                          r.id ? cuda_ptr(g, r) : nullptr, cuda_ptr(g, y), o->dm.n_embd, o->dm.n_used);
     CUDA_LAUNCHED();
 }
