@@ -96,6 +96,11 @@ static bool case_decode(std::istringstream & in, bool orient) {
     in >> path >> ref;
     image_u8 img;
     const bool ok = image_load(at(path), img, err, orient);
+    std::ifstream f(at(path), std::ios::binary);
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+    image_u8 mem;
+    std::string why;
+    CHECK(image_read(bytes, mem, why, orient) == ok && mem.w == img.w && mem.h == img.h && mem.px == img.px);
     return ref == "error" ? !ok : ok && same_u8(img, ref);
 }
 

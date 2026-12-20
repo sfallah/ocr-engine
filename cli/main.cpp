@@ -3,6 +3,8 @@
 // ocr <image or folder>... --out <folder> [--places n] --lm ... --mmproj ... [the same options]: every image on its own,
 // n of them decoded together (default 8), the text of a/page.png in <folder>/page.png.md. A page that fails is
 // reported and the others go on; the exit code is then 1.
+// ocr serve [--host 127.0.0.1] [--port 8080] [--places n] [--queue n] --lm ... --mmproj ... [the same options]: the engine
+// over HTTP (server.h), until Ctrl-C.
 // ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one document a line from
 // stdin (image paths separated by tabs) and answers each with "@@page <bytes>\n" and the text, so a caller can time
 // a warm page from outside.
@@ -17,8 +19,10 @@
 // The decoder's cache is f16, for Unlimited-OCR-2 f32 (the reference regime); --kv-f32 and --kv-f16 choose.
 #include "engine.h"
 #include "post.h"
+#include "server.h"
 
 #include <algorithm>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +56,12 @@ static bool expand(const std::vector<std::string> & paths, std::vector<std::stri
     return true;
 }
 
+static std::atomic<bool> stop{false};
+static void on_signal(int sig) {
+    stop = true;
+    signal(sig, SIG_DFL);   // a second one ends the program at once
+}
+
 int main(int argc, char ** argv) {
     std::string lm, mmproj, err;
     std::string prompt, mode, out_dir;
@@ -59,7 +69,9 @@ int main(int argc, char ** argv) {
     int guard = -1, guard_window = -1, max_tokens = -1, ctx = 0, max_page_tokens = -1, places = 0;
     bool stats = false, plain = false, serve = false, page_guard = true;
     int kv_f16 = -1;
-    for (int i = 1; i < argc; i++) {
+    const bool http = argc > 1 && !strcmp(argv[1], "serve");
+    server_options so;
+    for (int i = 1 + http; i < argc; i++) {
         const std::string a = argv[i];
         auto val = [&]() -> const char * {
             if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); exit(2); }
@@ -78,6 +90,13 @@ int main(int argc, char ** argv) {
             places = atoi(val());
             if (places < 1 || places > (int) engine_places_max()) { fprintf(stderr, "--places is 1 to %u\n", engine_places_max()); return 2; }
         }
+        else if (http && a == "--host") so.host = val();
+        else if (http && (a == "--port" || a == "--queue")) {
+            const int n = atoi(val());
+            if (n < 1 || n > (a == "--port" ? 65535 : 1000)) { fprintf(stderr, "%s is 1 to %d\n", a.c_str(), a == "--port" ? 65535 : 1000); return 2; }
+            if (a == "--port") so.port = n;
+            else so.queue = (size_t) n;
+        }
         else if (a == "--no-page-guard") page_guard = false;
         else if (a == "--stats") stats = true;
         else if (a == "--plain") plain = true;
@@ -91,13 +110,14 @@ int main(int argc, char ** argv) {
         else if (a[0] != '-') images.push_back(a);
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if ((images.empty() && !serve) || lm.empty() || mmproj.empty() || ctx < 0) {
-        fprintf(stderr, "usage: %s <image>... | <image or folder>... --out <folder> [--places n] | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
+    if (http ? serve || !images.empty() || !out_dir.empty() : images.empty() && !serve) lm.clear();
+    if (lm.empty() || mmproj.empty() || ctx < 0) {
+        fprintf(stderr, "usage: %s <image>... | <image or folder>... --out <folder> [--places n] | serve [--host a] [--port n] [--places n] [--queue n] | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
         return 2;
     }
     if (out_dir.empty()) {
         for (const std::string & p : images) if (fs::is_directory(p)) { fprintf(stderr, "%s is a folder: say with --out where the texts go\n", p.c_str()); return 2; }
-        if (places) { fprintf(stderr, "--places needs --out\n"); return 2; }
+        if (places && !http) { fprintf(stderr, "--places needs --out\n"); return 2; }
     } else {
         std::vector<std::string> all;
         std::set<std::string> names;
@@ -124,6 +144,19 @@ int main(int argc, char ** argv) {
     if (max_tokens >= 0) p.max_new_tokens = max_tokens;
     if (max_page_tokens >= 0) p.max_page_tokens = max_page_tokens;
     p.page_guard = page_guard;
+    if (http) {
+        if (places) so.places = (uint32_t) places;
+        so.plain = plain;
+        so.model = fs::path(lm).stem().string();
+        if (so.host != "127.0.0.1" && so.host != "localhost" && so.host != "::1")
+            fprintf(stderr, "warning: %s can be reached from other machines, and there is no password\n", so.host.c_str());
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+        const bool served = eng::serve(e, p, so, stop, [&](int port) { fprintf(stderr, "%s on http://%s:%d/v1\n", so.model.c_str(), so.host.c_str(), port); }, err);
+        if (!served) fprintf(stderr, "%s\n", err.c_str());
+        engine_close(e);
+        return served ? 0 : 1;
+    }
     const auto load = [&](const std::vector<std::string> & paths, std::vector<image_u8> & pages) {
         pages.assign(paths.size(), image_u8());
         for (size_t i = 0; i < paths.size(); i++) if (!image_load(paths[i], pages[i], err, engine_orient(e))) return false;

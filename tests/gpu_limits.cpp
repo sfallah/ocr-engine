@@ -7,6 +7,7 @@
 #include "plan.h"
 #include "test.h"
 
+#include <climits>
 #include <unistd.h>
 
 using namespace eng;
@@ -165,7 +166,7 @@ int main(int argc, char ** argv) {
             gpu_fail_in = 1;
             CHECK(!engine_ocr(e, page, params(e, "tiny"), r, err));
             CHECK(engine_ocr(e, page, params(e, "auto"), r, err) && r.ids == runs[0].want);
-            gpu_fail_in = -1;
+            gpu_fail_in = INT_MIN;
             CHECK(!engine_ocr(e, page, params(e, "tiny"), r, err));
             CHECK(!engine_ocr(e, page, params(e, "auto"), r, err));
             gpu_fail_in = 0;

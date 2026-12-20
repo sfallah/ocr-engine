@@ -41,6 +41,7 @@ struct engine {
     int32_t   page_id = -1;
     gbuf      doc_global, doc_tiles;          // the features of a document's pages
     size_t    doc_global_bytes = 0, doc_tiles_bytes = 0;
+    std::function<bool(const std::vector<int32_t> &)> token;   // of a document read alone in engine_ocr_many
 };
 
 static const uint32_t max_tiles = 32;   // the most any model of the family makes
@@ -349,6 +350,7 @@ static bool step(engine * e, writing & w, std::string & err) {
     const int32_t id = dec_next(e->dec, w.banned.data(), w.banned.size());
     if (id < 0) { err = "no token could be chosen"; return false; }
     w.add(e, id);
+    if (e->token && !e->token(w.out.ids)) { err = "stopped"; return false; }
     return true;
 }
 
@@ -530,6 +532,7 @@ static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
         if (out.ids.empty()) out.first_token_ms = now_ms() - t0;
         out.ids.push_back(id);
         ended = id == e->tok.eos();
+        if (e->token && !e->token(out.ids)) { err = "stopped"; return false; }
     }
     out.decode_ms = now_ms() - t0;
     out.hit_limit = !ended;
@@ -545,9 +548,12 @@ bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
     return run(e, err, [&] { return ocr_pages(e, pages, p, out, err); });
 }
 
+std::string engine_text(const engine * e, const int32_t * ids, size_t n) { return e->tok.decode(ids, n - (n && ids[n - 1] == e->tok.eos())); }
+bool        engine_strips(const engine * e) { return !e->dash; }
+
 uint32_t engine_places_max() { return dec_seqs_max(); }
 
-void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done) {
+void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done, const ocr_token & token) {
     struct reading { ocr_job job; writing w; dec_seq * s; };
     std::vector<reading> in;         // in the order they joined
     std::vector<dec_seq *> idle;     // caches without a document
@@ -592,7 +598,9 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
         close_idle();
         ocr_result r;
         std::string err;
+        if (token) e->token = [&](const std::vector<int32_t> & ids) { return token(job.id, ids); };
         const bool ok = engine_ocr_pages(e, job.pages, job.p, r, err);
+        e->token = nullptr;
         cache_as_opened();
         done(job.id, ok, r, err);
     };
@@ -610,6 +618,7 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
             }
             writing w;
             if (!begin_page(e, job.pages[0], job.p, w, err)) { fail(job, err); return; }
+            if (token && w.out.ids.size() && !token(job.id, w.out.ids)) { fail(job, "stopped"); return; }
             if (!w.more()) {
                 w.finish(e);
                 done(job.id, true, w.out, err);
@@ -645,12 +654,13 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
         }
         for (size_t i = 0; i < in.size(); i++) if (id[i] >= 0) in[i].w.add(e, id[i]);
         for (size_t i = in.size(); i-- > 0;) {
-            if (id[i] >= 0 && in[i].w.more()) continue;
+            const bool stop = id[i] >= 0 && token && !token(in[i].job.id, in[i].w.out.ids);
+            if (id[i] >= 0 && !stop && in[i].w.more()) continue;
             reading r = std::move(in[i]);
             in.erase(in.begin() + i);
             idle.push_back(r.s);
             full = false;
-            if (id[i] < 0) { fail(r.job, "no token could be chosen"); continue; }
+            if (id[i] < 0 || stop) { fail(r.job, stop ? "stopped" : "no token could be chosen"); continue; }
             r.w.finish(e);
             done(r.job.id, true, r.w.out, "");
         }

@@ -336,13 +336,19 @@ void normalize(const image_u8 & src, int x0, int y0, int w, int h, float * dst) 
 bool image_load(const std::string & path, image_u8 & img, std::string & err, bool orient) {
     std::vector<uint8_t> data;
     if (!read_file(path, data)) { err = "cannot read " + path; return false; }
+    if (image_read(data, img, err, orient)) return true;
+    err = path + ": " + err;
+    return false;
+}
+
+bool image_read(const std::vector<uint8_t> & data, image_u8 & img, std::string & err, bool orient) {
     const bool png = data.size() >= 8 && memcmp(data.data(), "\x89PNG\r\n\x1a\n", 8) == 0;
     const bool jpeg = data.size() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
     image_u8 out;
     int o = 0;
     std::string why = "not a PNG or JPEG file";
     if (png ? !png_read(data, orient, out, o, why) : !(jpeg && decode_jpeg(data, out, why))) {
-        err = path + ": " + why;
+        err = why;
         return false;
     }
     if (orient) apply_orientation(out, png ? o : find_orientation(data));

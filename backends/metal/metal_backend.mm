@@ -42,7 +42,7 @@ static gbuf add_buffer(gpu * g, id<MTLBuffer> b) {
 int gpu_fail_in = 0;
 
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
-    if (gpu_fail_in && --gpu_fail_in <= 0) return {};
+    if (gpu_fail_in < 0 ? gpu_fail_in++ : gpu_fail_in && --gpu_fail_in == 0) return {};
     id<MTLBuffer> b = [g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared];
     return b ? add_buffer(g, b) : gbuf{};
 }
@@ -70,7 +70,8 @@ void gpu_read(gpu * g, gbuf b, void * dst, size_t bytes) {
     memcpy(dst, (const uint8_t *) g->bufs[b.id].contents + b.offset, bytes);
 }
 
-void gpu_sync(gpu * g) {
+// Metal hands out autoreleased command buffers and encoders, and a C++ program has no pool that drains them
+void gpu_sync(gpu * g) { @autoreleasepool {
     if (!g->cb) return;
     [g->enc endEncoding];
     [g->cb commit];
@@ -80,7 +81,7 @@ void gpu_sync(gpu * g) {
     g->cb = nil;
     if (cb.status == MTLCommandBufferStatusError) throw gpu_error(std::string("Metal command buffer failed: ") + cb.error.localizedDescription.UTF8String);
     g->last_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
-}
+} }
 
 double gpu_last_ms(const gpu * g) { return g->last_ms; }
 
@@ -97,17 +98,17 @@ gbuf gpu_map(gpu * g, const gguf_file & f, std::string & err) {
 gweight gpu_tensor(gpu *, gbuf file, const gguf_tensor & t) { return { { file.id, file.offset + t.offset }, t.type }; }
 
 id<MTLComputeCommandEncoder> metal_encoder(gpu * g) {
-    if (!g->cb) {
+    if (!g->cb) @autoreleasepool {
         g->cb = [g->queue commandBuffer];
         g->enc = [g->cb computeCommandEncoder];
     }
     return g->enc;
 }
 
-void metal_parallel(gpu * g, bool on) {
+void metal_parallel(gpu * g, bool on) { @autoreleasepool {
     [metal_encoder(g) endEncoding];
     g->enc = [g->cb computeCommandEncoderWithDispatchType:on ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
-}
+} }
 
 id<MTLComputePipelineState> metal_pipeline(gpu * g, const char * file, const char * fn, std::initializer_list<uint32_t> consts) {
     std::string key = std::string(file) + ":" + fn;

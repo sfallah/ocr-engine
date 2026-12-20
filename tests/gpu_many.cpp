@@ -5,6 +5,7 @@
 #include "image.h"
 #include "test.h"
 
+#include <climits>
 #include <algorithm>
 
 using namespace eng;
@@ -107,6 +108,28 @@ int main(int argc, char ** argv) {
             const tally t = many(e, docs, places, places);
             CHECK_EQ(t.right, docs.size());
         }
+        if (whole) {   // some are stopped on the way, the others do not notice
+            std::vector<int> ended(docs.size());
+            std::vector<size_t> last(docs.size());
+            size_t n = 0, wrong = 0;
+            const auto stops = [&](uint64_t id) { return docs[id].ids.size() > 30 && (id % 2 == 0 || docs[id].pages.size() > 1); };
+            engine_ocr_many(e, 4, [&](ocr_job & job, bool) {
+                if (n == docs.size()) return false;
+                job.id = n++;
+                job.pages = docs[job.id].pages;
+                job.p = params(e, docs[job.id]);
+                return true;
+            }, [&](uint64_t id, bool ok, ocr_result & r, const std::string & err) {
+                ended[id]++;
+                if (stops(id)) wrong += ok || err != "stopped" || last[id] != 20;
+                else wrong += ok ? r.ids != docs[id].ids : err != docs[id].err;
+            }, [&](uint64_t id, const std::vector<int32_t> & ids) {
+                wrong += ids.size() != ++last[id] || ids.back() != docs[id].ids[ids.size() - 1];
+                return !(stops(id) && ids.size() == 20);
+            });
+            CHECK_EQ(wrong, (size_t) 0);
+            CHECK(std::count(ended.begin(), ended.end(), 1) == (long) docs.size());
+        }
         // every allocation fails once; then all of them from some document on
         if (std::string(s.name) == "v1" || std::string(s.name) == "unlimited") {
             std::vector<doc> few = { { { small }, 12 }, { { im[1] }, 4 }, { { other }, 9 }, { { small }, 6 } };
@@ -133,7 +156,7 @@ int main(int argc, char ** argv) {
             if (!e) continue;
             printf("%-10s %d allocations failed in turn\n", s.name, n - 1);
             for (size_t from = 0; from < few.size() && reopen(); from++) {
-                const tally t = many(e, few, 3, 0, [&](size_t i) { if (i == from) gpu_fail_in = -1; });
+                const tally t = many(e, few, 3, 0, [&](size_t i) { if (i == from) gpu_fail_in = INT_MIN; });
                 gpu_fail_in = 0;
                 CHECK_EQ(t.wrong, (size_t) 0);
                 const tally again = many(e, few, 3, 0);

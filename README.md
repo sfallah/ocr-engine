@@ -67,6 +67,33 @@ Up to 8 pages are decoded together (`--places`), and each gets the text it gets 
 memory waits for another to end; one that fails is reported, and the others go on. Unlimited-OCR-2 reads one page after
 the other.
 
+### Server
+
+```sh
+build/ocr serve --lm deepseek-ocr-bf16.gguf --mmproj mmproj-deepseek-ocr-bf16.gguf
+```
+
+It answers `POST /v1/chat/completions` on `http://127.0.0.1:8080` in OpenAI's format, whole or as a stream:
+
+```python
+import base64
+from openai import OpenAI
+
+image = base64.b64encode(open("page.png", "rb").read()).decode()
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+r = client.chat.completions.create(model="ocr", temperature=0, messages=[{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}}]}])
+print(r.choices[0].message.content)
+```
+
+- One user message. Its images are the pages of one document, as `data:` URLs; the server opens no addresses and no paths.
+- Text in the message replaces the model's default prompt. The place of the image is filled in unless the text has `<image>`.
+- `max_tokens`, `stream`, `stream_options.include_usage` and the release servers' `images_config` are read. A temperature
+  other than 0 or `n` other than 1 is an error, other fields are ignored.
+- Requests are read together like the pages of a folder, and each gets the text it gets alone. A document of several
+  pages, and any of Unlimited-OCR-2, waits until it can be read alone.
+- It can be reached from this machine only, unless `--host` says otherwise. There is no password and no TLS.
+
 | Option | |
 |---|---|
 | `--prompt text` | replace the default prompt |
@@ -79,7 +106,8 @@ the other.
 | `--stats` | print token counts and timings to stderr |
 | `--kv-f32`, `--kv-f16` | the attention cache in f32 or f16; default f16, for Unlimited-OCR-2 f32 |
 | `--out folder` | every image on its own, its text in this folder |
-| `--places n` | with `--out`: pages decoded together, 1 to 32, default 8 |
+| `--places n` | with `--out` and `serve`: pages decoded together, 1 to 32, default 8 |
+| `--host a`, `--port n`, `--queue n` | `serve`: where it listens (127.0.0.1, 8080), and how many requests wait at most (32) before others get a 503 |
 | `--serve` | load once, then read one document a line from stdin (image paths separated by tabs) and answer each with `@@page <bytes>` and the text |
 
 ## Quantized weights
@@ -191,3 +219,6 @@ the dumps.
 MIT. Bundled, pinned so that decoded pixels match the reference: [libjpeg-turbo](https://libjpeg-turbo.org) 3.1.4.1
 (BSD-style), [zlib](https://zlib.net) 1.3.2 and [zlib-ng](https://github.com/zlib-ng/zlib-ng) 2.3.3 (zlib license), and
 nine C files of [Pillow](https://python-pillow.org) 12.3.0's `libImaging`, unchanged (MIT-CMU, `third_party/pillow-12.3.0/LICENSE`).
+The server uses [cpp-httplib](https://github.com/yhirose/cpp-httplib) 0.66.0 and
+[nlohmann/json](https://github.com/nlohmann/json) 3.12.0, both MIT and unchanged. The build checks the SHA-256 of all of them
+but Pillow's files.

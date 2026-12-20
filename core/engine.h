@@ -78,10 +78,16 @@ struct ocr_job {
 using ocr_next = std::function<bool(ocr_job & job, bool idle)>;
 // A document is read, or failed with err; they end in any order. decode_ms counts the steps shared with others.
 using ocr_done = std::function<void(uint64_t id, bool ok, ocr_result & r, const std::string & err)>;
+// After every token of a document, with its ids so far; false stops it, and it ends as failed, "stopped".
+using ocr_token = std::function<bool(uint64_t id, const std::vector<int32_t> & ids)>;
 // A document without room on the GPU waits until another ends, and fails only if it has none alone. Documents of
 // several pages and those of Unlimited-OCR-2 are read alone. places is at most engine_places_max().
-void     engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done);
+void     engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done, const ocr_token & token = nullptr);
 uint32_t engine_places_max();
+
+// The text of generated ids, without the end token, not stripped; whether a result's text is stripped
+std::string engine_text(const engine * e, const int32_t * ids, size_t n);
+bool        engine_strips(const engine * e);
 
 // whether the model's release turns an image by its EXIF orientation (image_load's orient); Unlimited-OCR-2 does not
 bool engine_orient(const engine * e);

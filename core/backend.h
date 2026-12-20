@@ -37,7 +37,7 @@ struct gpu_error : std::runtime_error { using std::runtime_error::runtime_error;
 
 gbuf  gpu_alloc(gpu * g, size_t bytes);     // zeroed; throws gpu_error
 gbuf  gpu_try_alloc(gpu * g, size_t bytes); // zeroed; none if out of memory
-extern int gpu_fail_in;                     // for tests: the n-th allocation from now fails, 0 = none, -1 = all
+extern int gpu_fail_in;                     // for tests: the n-th allocation from now fails; below 0: the next -n do
 void  gpu_free(gpu * g, gbuf b);            // nothing if it is free already
 void  gpu_write(gpu * g, gbuf b, const void * src, size_t bytes);
 void  gpu_read(gpu * g, gbuf b, void * dst, size_t bytes);   // syncs first

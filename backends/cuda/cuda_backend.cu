@@ -51,7 +51,7 @@ static gbuf add_buffer(gpu * g, char * p) {
 int gpu_fail_in = 0;
 
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
-    if (gpu_fail_in && --gpu_fail_in <= 0) return {};
+    if (gpu_fail_in < 0 ? gpu_fail_in++ : gpu_fail_in && --gpu_fail_in == 0) return {};
     char * p = nullptr;
     if (cudaMalloc(&p, bytes ? bytes : 16) != cudaSuccess) { cudaGetLastError(); return {}; }
     gpu_sync(g);
