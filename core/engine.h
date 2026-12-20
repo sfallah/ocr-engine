@@ -10,6 +10,7 @@
 #include "plan.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,21 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
 // The pages of one document; Unlimited-OCR and Unlimited-OCR-2 take more than one. Unlimited-OCR gives every page of
 // several one 1024 view, with prompt_pages and guard_window_pages; PAGES_TILES is refused for them.
 bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err);
+
+// Many documents, up to places of them decoded together, each with the result it has alone.
+struct ocr_job {
+    std::vector<image_u8> pages;
+    ocr_params            p;
+    uint64_t              id = 0;
+};
+// The next document into job, or false if there is none now; idle: none is being read, and false ends the run.
+using ocr_next = std::function<bool(ocr_job & job, bool idle)>;
+// A document is read, or failed with err; they end in any order. decode_ms counts the steps shared with others.
+using ocr_done = std::function<void(uint64_t id, bool ok, ocr_result & r, const std::string & err)>;
+// A document without room on the GPU waits until another ends, and fails only if it has none alone. Documents of
+// several pages and those of Unlimited-OCR-2 are read alone. places is at most engine_places_max().
+void     engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done);
+uint32_t engine_places_max();
 
 // whether the model's release turns an image by its EXIF orientation (image_load's orient); Unlimited-OCR-2 does not
 bool engine_orient(const engine * e);

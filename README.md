@@ -56,6 +56,17 @@ Unlimited-OCR reads the pages as the release's `infer_multi()` does: one 1024 vi
 Unlimited-OCR-2's output is the model's raw layout blocks (`<PAGE><BLOCK>title<LEVEL1>[x1,y1,x2,y2]<FORK>...`), one `<PAGE>` per
 page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-OCR) turns it into Markdown.
 
+To read many pages that do not belong together, name a folder for the texts. Every image is then read on its own, a
+folder stands for the PNG and JPEG files in it, and the text of `scans/p1.png` goes to `texts/p1.png.md`:
+
+```sh
+build/ocr scans/ --out texts/ --lm deepseek-ocr-bf16.gguf --mmproj mmproj-deepseek-ocr-bf16.gguf
+```
+
+Up to 8 pages are decoded together (`--places`), and each gets the text it gets alone. A page without room in the GPU
+memory waits for another to end; one that fails is reported, and the others go on. Unlimited-OCR-2 reads one page after
+the other.
+
 | Option | |
 |---|---|
 | `--prompt text` | replace the default prompt |
@@ -67,6 +78,8 @@ page. The authors' `utils/process_unlimitedOCR2.py` (github.com/baidu/Unlimited-
 | `--plain` | drop the grounding tags from the output; several pages of Unlimited-OCR: the `result.md` layout (not for Unlimited-OCR-2) |
 | `--stats` | print token counts and timings to stderr |
 | `--kv-f32`, `--kv-f16` | the attention cache in f32 or f16; default f16, for Unlimited-OCR-2 f32 |
+| `--out folder` | every image on its own, its text in this folder |
+| `--places n` | with `--out`: pages decoded together, 1 to 32, default 8 |
 | `--serve` | load once, then read one document a line from stdin (image paths separated by tabs) and answer each with `@@page <bytes>` and the text |
 
 ## Quantized weights

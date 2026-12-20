@@ -623,11 +623,10 @@ dec_seq * dec_seq_open(decoder * d) {
     return s.release();
 }
 
-void dec_seq_close(decoder * d, dec_seq * s) {
+void dec_seq_close(gpu * g, dec_seq * s) {
     if (!s) return;
-    gpu_free(d->g, s->kc);
-    gpu_free(d->g, s->vc);
-    if (d->alone == s) d->alone = nullptr;
+    gpu_free(g, s->kc);
+    gpu_free(g, s->vc);
     delete s;
 }
 
@@ -703,9 +702,16 @@ void dec_seqs_next(decoder * d, dec_seq * const * s, uint32_t n, const dec_ban *
     if (n == 0) return;
     if (n == 1) {   // the step of one sequence, recorded as long as it is the same one
         const bool warm = d->warm && d->alone == in[0];
+        const dec_seq before = *in[0];
         dec_seq_swap(d, in[0]);
         d->warm = warm;
-        id[of[0]] = dec_next(d, bans.data(), bans.size());
+        try {
+            id[of[0]] = dec_next(d, bans.data(), bans.size());
+        } catch (...) {
+            dec_seq_swap(d, in[0]);
+            *in[0] = before;
+            throw;
+        }
         const bool ran = d->warm;
         dec_seq_swap(d, in[0]);
         d->warm = ran;

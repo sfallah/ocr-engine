@@ -1,5 +1,8 @@
 // ocr <image>... --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n]
 //     [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]
+// ocr <image or folder>... --out <folder> [--places n] --lm ... --mmproj ... [the same options]: every image on its own,
+// n of them decoded together (default 8), the text of a/page.png in <folder>/page.png.md. A page that fails is
+// reported and the others go on; the exit code is then 1.
 // ocr --serve --lm ... --mmproj ... [the same options]: loads the models once, then reads one document a line from
 // stdin (image paths separated by tabs) and answers each with "@@page <bytes>\n" and the text, so a caller can time
 // a warm page from outside.
@@ -15,20 +18,45 @@
 #include "engine.h"
 #include "post.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
 using namespace eng;
+namespace fs = std::filesystem;
+
+// the images of the folders among paths, by name, in the place of the folder
+static bool expand(const std::vector<std::string> & paths, std::vector<std::string> & images, std::string & err) {
+    for (const std::string & p : paths) {
+        std::error_code ec;
+        if (!fs::is_directory(p, ec)) { images.push_back(p); continue; }
+        std::vector<std::string> in;
+        fs::directory_iterator it(p, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::string x = it->path().extension().string();
+            for (char & c : x) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if ((x == ".png" || x == ".jpg" || x == ".jpeg") && it->path().filename().string()[0] != '.') in.push_back(it->path().string());
+        }
+        if (ec) { err = p + ": " + ec.message(); return false; }
+        if (in.empty()) { err = "no PNG or JPEG files in " + p; return false; }
+        std::sort(in.begin(), in.end());
+        images.insert(images.end(), in.begin(), in.end());
+    }
+    return true;
+}
 
 int main(int argc, char ** argv) {
     std::string lm, mmproj, err;
-    std::string prompt, mode;
+    std::string prompt, mode, out_dir;
     std::vector<std::string> images;
-    int guard = -1, guard_window = -1, max_tokens = -1, ctx = 0, max_page_tokens = -1;
+    int guard = -1, guard_window = -1, max_tokens = -1, ctx = 0, max_page_tokens = -1, places = 0;
     bool stats = false, plain = false, serve = false, page_guard = true;
     int kv_f16 = -1;
     for (int i = 1; i < argc; i++) {
@@ -45,6 +73,11 @@ int main(int argc, char ** argv) {
         else if (a == "--max-tokens") max_tokens = atoi(val());
         else if (a == "--ctx") ctx = atoi(val());
         else if (a == "--max-page-tokens") max_page_tokens = atoi(val());
+        else if (a == "--out") out_dir = val();
+        else if (a == "--places") {
+            places = atoi(val());
+            if (places < 1 || places > (int) engine_places_max()) { fprintf(stderr, "--places is 1 to %u\n", engine_places_max()); return 2; }
+        }
         else if (a == "--no-page-guard") page_guard = false;
         else if (a == "--stats") stats = true;
         else if (a == "--plain") plain = true;
@@ -59,8 +92,25 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if ((images.empty() && !serve) || lm.empty() || mmproj.empty() || ctx < 0) {
-        fprintf(stderr, "usage: %s <image>... | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
+        fprintf(stderr, "usage: %s <image>... | <image or folder>... --out <folder> [--places n] | --serve, --lm <model.gguf> --mmproj <mmproj.gguf> [--prompt text] [--mode auto|tiny|small|base|large|gundam] [--guard n] [--guard-window n] [--max-tokens n] [--ctx n] [--max-page-tokens n] [--no-page-guard] [--plain] [--stats] [--kv-f32 | --kv-f16]\n", argv[0]);
         return 2;
+    }
+    if (out_dir.empty()) {
+        for (const std::string & p : images) if (fs::is_directory(p)) { fprintf(stderr, "%s is a folder: say with --out where the texts go\n", p.c_str()); return 2; }
+        if (places) { fprintf(stderr, "--places needs --out\n"); return 2; }
+    } else {
+        std::vector<std::string> all;
+        std::set<std::string> names;
+        std::error_code ec;
+        if (serve) { fprintf(stderr, "--serve and --out do not go together\n"); return 2; }
+        if (!expand(images, all, err)) { fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        images = all;
+        for (const std::string & p : images) {
+            const std::string name = fs::path(p).filename().string();
+            if (!names.insert(name).second) { fprintf(stderr, "two images are named %s, and their texts would be one file\n", name.c_str()); return 2; }
+        }
+        fs::create_directories(out_dir, ec);
+        if (!fs::is_directory(out_dir)) { fprintf(stderr, "cannot make the folder %s\n", out_dir.c_str()); return 1; }
     }
     engine * e = engine_open(lm, mmproj, (uint32_t) ctx, err, kv_f16);
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -79,22 +129,51 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < paths.size(); i++) if (!image_load(paths[i], pages[i], err, engine_orient(e))) return false;
         return true;
     };
-    const auto page = [&](const std::vector<image_u8> & ims, std::string & text) {
-        ocr_result r;
-        if (!engine_ocr_pages(e, ims, p, r, err)) return false;
-        text = (!plain ? r.text : ims.size() > 1 ? plain_pages(r.text, ims.size()) : strip_grounding(r.text)) + "\n";
+    const auto finish = [&](const ocr_result & r, size_t n_pages, std::string & text) {
+        text = (!plain ? r.text : n_pages > 1 ? plain_pages(r.text, n_pages) : strip_grounding(r.text)) + "\n";
         if (stats) {
             const int n = (int) r.ids.size();
             fprintf(stderr, "prompt %d tokens, generated %d%s\n", r.n_prompt, n, r.hit_limit ? " (token limit reached)" : "");
             fprintf(stderr, "preprocess %.1f ms, encode %.1f ms, prefill %.1f ms, first token %.1f ms, decode %.1f ms (%.1f tok/s)\n",
                     r.preprocess_ms, r.encode_ms, r.prefill_ms, r.first_token_ms, r.decode_ms, n > 1 ? (n - 1) / (r.decode_ms - r.first_token_ms) * 1e3 : 0.0);
         }
+    };
+    const auto page = [&](const std::vector<image_u8> & ims, std::string & text) {
+        ocr_result r;
+        if (!engine_ocr_pages(e, ims, p, r, err)) return false;
+        finish(r, ims.size(), text);
         return true;
     };
     bool ok = true;
     std::string text;
     std::vector<image_u8> pages;
-    if (!serve) {
+    if (!out_dir.empty()) {
+        size_t at = 0, ended = 0, failed = 0;
+        const auto report = [&](size_t i, const std::string & why) {
+            const bool named = why.rfind(images[i], 0) == 0;
+            fprintf(stderr, "[%zu/%zu] %s%s%s\n", ++ended, images.size(), named ? "" : images[i].c_str(), why.empty() || named ? "" : ": ", why.c_str());
+            failed += !why.empty();
+        };
+        engine_ocr_many(e, places ? (uint32_t) places : 8, [&](ocr_job & job, bool) {
+            for (; at < images.size(); at++) {
+                if (!load({ images[at] }, job.pages)) { report(at, err); continue; }
+                job.p = p;
+                job.id = at++;
+                return true;
+            }
+            return false;
+        }, [&](uint64_t i, bool read, ocr_result & r, const std::string & why) {
+            if (!read) { report(i, why); return; }
+            finish(r, 1, text);
+            const fs::path to = fs::path(out_dir) / (fs::path(images[i]).filename().string() + ".md");
+            std::ofstream f(to, std::ios::binary);
+            f << text;
+            f.close();
+            report(i, f ? "" : "cannot write " + to.string());
+        });
+        ok = failed == 0;
+        if (failed) fprintf(stderr, "%zu of %zu pages failed\n", failed, images.size());
+    } else if (!serve) {
         ok = load(images, pages) && page(pages, text);
         if (ok) fputs(text.c_str(), stdout);
         else fprintf(stderr, "%s\n", err.c_str());

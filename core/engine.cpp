@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 
 namespace eng {
 
@@ -84,9 +85,14 @@ static bool set_up(engine * e, std::string & err) {
     return e->dec != nullptr;
 }
 
+// the ops of a failed page are over
+static void settle(engine * e) {
+    try { gpu_sync(e->g); } catch (const gpu_error &) {}
+}
+
 // everything a page leaves on the GPU except the model files
 static void release(engine * e) {
-    try { gpu_sync(e->g); } catch (const gpu_error &) {}   // the ops of the failed page
+    settle(e);
     dec_close(e->dec);
     e->dec = nullptr;
     enc_clip_free(e->clip);
@@ -256,17 +262,43 @@ static bool replay(engine * e, const std::vector<int32_t> & ids, std::string & e
     return dec_prefill_forced(e->dec, plan, e->image, e->tiles, n_prompt, err);
 }
 
-static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err);
+namespace {
 
-static bool ocr_page(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
+// a sequence that is being generated
+struct writing {
+    ocr_result           out;
+    std::vector<int32_t> hist, banned;   // prompt and output
+    ngram_guard          guard;
+    int                  limit = 0;
+    bool                 ended = false;
+    double               t0 = 0;
+
+    bool more() const { return (int) out.ids.size() < limit && !ended; }
+    void ban() { if (guard.n > 0) ngram_banned(guard, hist.data(), hist.size(), banned); }
+    void add(const engine * e, int32_t id) {
+        if (out.ids.empty()) out.first_token_ms = now_ms() - t0;
+        out.ids.push_back(id);
+        hist.push_back(id);
+        ended = id == e->tok.eos();
+    }
+    void finish(const engine * e) {
+        out.decode_ms = now_ms() - t0;
+        out.hit_limit = !ended;
+        out.text = py_strip(e->tok.decode(out.ids.data(), out.ids.size() - (ended ? 1 : 0)));
+    }
+};
+
+} // namespace
+
+static bool read_prompt(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, writing & w, std::string & err);
+
+// one page up to its first token
+static bool begin_page(engine * e, const image_u8 & img, const ocr_params & p, writing & w, std::string & err) {
+    ocr_result & out = w.out;
     out = ocr_result();
     if (!known_mode(e, p.mode)) { err = "not a mode of this model's card"; return false; }
     // Tiny and Large are set up on their first page, not at open, to save their memory
-    if (!p.mode.crop_mode && p.mode.image_size != 1024 && p.mode.image_size != e->tile && !e->all_set_up && !set_up_views(e, true, err)) {
-        std::string again;   // back to the views of open, so the next pages still run
-        if (!set_up_views(e, false, again)) err += "; " + again;
-        return false;
-    }
+    if (!p.mode.crop_mode && p.mode.image_size != 1024 && p.mode.image_size != e->tile && !e->all_set_up && !set_up_views(e, true, err)) throw gpu_error(err);
     double t0 = now_ms();
     image_views views;
     if (!image_preprocess(img, p.mode, views, err, e->min_tiles, e->max_tiles, e->tile)) return false;
@@ -309,34 +341,43 @@ static bool ocr_page(engine * e, const image_u8 & img, const ocr_params & p, ocr
     if (!image.id) return false;
     gpu_sync(e->g);
     out.encode_ms = now_ms() - t0;
-    return generate(e, plan, image, tiles, p, out, err);
+    return read_prompt(e, plan, image, tiles, p, w, err);
 }
 
-// the prompt through the decoder, then the most likely token the guard allows, up to the end token
-static bool generate(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, ocr_result & out, std::string & err) {
+static bool step(engine * e, writing & w, std::string & err) {
+    w.ban();
+    const int32_t id = dec_next(e->dec, w.banned.data(), w.banned.size());
+    if (id < 0) { err = "no token could be chosen"; return false; }
+    w.add(e, id);
+    return true;
+}
+
+// the prompt through the decoder, and the first token
+static bool read_prompt(engine * e, const prompt_plan & plan, gbuf image, gbuf tiles, const ocr_params & p, writing & w, std::string & err) {
     e->feat = image;
-    double t0 = now_ms();
+    const double t0 = now_ms();
     if (!start(e, plan, image, tiles, err)) return false;
     gpu_sync(e->g);
-    out.prefill_ms = now_ms() - t0;
+    w.t0 = now_ms();
+    w.out.prefill_ms = w.t0 - t0;
+    w.hist = plan.ids;
+    w.guard = p.guard;
+    w.limit = std::min<int>(p.max_new_tokens, (int) dec_n_max(e->dec) - w.out.n_prompt);
+    return !w.more() || step(e, w, err);
+}
 
-    t0 = now_ms();
-    std::vector<int32_t> hist = plan.ids, banned;
-    const int limit = std::min<int>(p.max_new_tokens, (int) dec_n_max(e->dec) - out.n_prompt);
-    bool ended = false;
-    while ((int) out.ids.size() < limit && !ended) {
-        if (p.guard.n > 0) ngram_banned(p.guard, hist.data(), hist.size(), banned);
-        const int32_t id = dec_next(e->dec, banned.data(), banned.size());
-        if (id < 0) { err = "no token could be chosen"; return false; }
-        if (out.ids.empty()) out.first_token_ms = now_ms() - t0;
-        out.ids.push_back(id);
-        hist.push_back(id);
-        ended = id == e->tok.eos();
-    }
-    out.decode_ms = now_ms() - t0;
-    out.hit_limit = !ended;
-    out.text = py_strip(e->tok.decode(out.ids.data(), out.ids.size() - (ended ? 1 : 0)));
+// then the most likely token the guard allows, up to the end token
+static bool write_rest(engine * e, writing & w, std::string & err) {
+    while (w.more()) if (!step(e, w, err)) return false;
+    w.finish(e);
     return true;
+}
+
+static bool ocr_page(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
+    writing w;
+    const bool ok = begin_page(e, img, p, w, err) && write_rest(e, w, err);
+    out = std::move(w.out);
+    return ok;
 }
 
 // buf holds at least bytes, its contents dropped
@@ -392,7 +433,11 @@ static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const 
 
     ocr_params q = p;
     if (p.guard_window_pages > 0) q.guard.window = p.guard_window_pages;
-    return generate(e, plan, e->doc_global, {}, q, out, err);
+    writing w;
+    w.out = std::move(out);
+    const bool ok = read_prompt(e, plan, e->doc_global, {}, q, w, err) && write_rest(e, w, err);
+    out = std::move(w.out);
+    return ok;
 }
 
 static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
@@ -498,6 +543,136 @@ bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_resu
 
 bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
     return run(e, err, [&] { return ocr_pages(e, pages, p, out, err); });
+}
+
+uint32_t engine_places_max() { return dec_seqs_max(); }
+
+void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done) {
+    struct reading { ocr_job job; writing w; dec_seq * s; };
+    std::vector<reading> in;         // in the order they joined
+    std::vector<dec_seq *> idle;     // caches without a document
+    std::deque<ocr_job> waiting;     // taken from next, but there was no room
+    bool full = false;               // no room until a document ends
+    bool by_itself = false;          // the first of waiting found no room though no other was read
+    places = std::min(std::max(places, 1u), dec_seqs_max());
+
+    const auto fail = [&](const ocr_job & job, const std::string & err) { ocr_result r; done(job.id, false, r, err); };
+    const auto close_idle = [&] {
+        for (dec_seq * s : idle) dec_seq_close(e->g, s);
+        idle.clear();
+    };
+    const auto wait = [&](ocr_job & job) {
+        waiting.push_front(std::move(job));
+        full = !in.empty();
+        by_itself = in.empty();
+    };
+    const auto drop_last = [&] {
+        reading r = std::move(in.back());
+        in.pop_back();
+        dec_seq_close(e->g, r.s);
+        wait(r.job);
+    };
+    // after a failure: everything on the GPU anew but the caches of the documents, which go on
+    const auto rebuild = [&] {
+        settle(e);
+        close_idle();
+        release(e);
+        while (in.size()) {
+            std::string err;
+            try {
+                if (set_up(e, err)) return;
+            } catch (const gpu_error &) {} catch (const std::bad_alloc &) {}
+            release(e);
+            drop_last();
+        }
+    };
+    // a document of several pages may have left a larger cache
+    const auto cache_as_opened = [&] { if (e->dec && e->n_ctx != e->n_ctx_open) release(e); };
+    const auto alone = [&](const ocr_job & job) {
+        close_idle();
+        ocr_result r;
+        std::string err;
+        const bool ok = engine_ocr_pages(e, job.pages, job.p, r, err);
+        cache_as_opened();
+        done(job.id, ok, r, err);
+    };
+    const auto join = [&](ocr_job & job) {
+        std::string err;
+        try {
+            if (!set_up(e, err)) throw gpu_error(err);
+            if (idle.empty()) {
+                try {
+                    idle.push_back(dec_seq_open(e->dec));
+                } catch (const gpu_error &) {
+                    wait(job);
+                    return;
+                }
+            }
+            writing w;
+            if (!begin_page(e, job.pages[0], job.p, w, err)) { fail(job, err); return; }
+            if (!w.more()) {
+                w.finish(e);
+                done(job.id, true, w.out, err);
+                return;
+            }
+            dec_seq_swap(e->dec, idle.back());
+            in.push_back({ std::move(job), std::move(w), idle.back() });
+            idle.pop_back();
+            return;
+        } catch (const gpu_error &) {} catch (const std::bad_alloc &) {}
+        wait(job);
+        rebuild();
+    };
+    const auto step_all = [&] {
+        std::vector<dec_seq *> s;
+        std::vector<dec_ban> bans;
+        std::vector<int32_t> id(in.size());
+        for (reading & r : in) {
+            r.w.ban();
+            s.push_back(r.s);
+            bans.push_back({ r.w.banned.data(), r.w.banned.size() });
+        }
+        bool ok = false;
+        try {
+            dec_seqs_next(e->dec, s.data(), (uint32_t) s.size(), bans.data(), id.data());
+            ok = true;
+        } catch (const gpu_error &) {} catch (const std::bad_alloc &) {}
+        if (!ok) {
+            settle(e);
+            drop_last();
+            rebuild();
+            return;
+        }
+        for (size_t i = 0; i < in.size(); i++) if (id[i] >= 0) in[i].w.add(e, id[i]);
+        for (size_t i = in.size(); i-- > 0;) {
+            if (id[i] >= 0 && in[i].w.more()) continue;
+            reading r = std::move(in[i]);
+            in.erase(in.begin() + i);
+            idle.push_back(r.s);
+            full = false;
+            if (id[i] < 0) { fail(r.job, "no token could be chosen"); continue; }
+            r.w.finish(e);
+            done(r.job.id, true, r.w.out, "");
+        }
+    };
+
+    cache_as_opened();
+    for (;;) {
+        while (in.size() < places && !full) {
+            ocr_job job;
+            const bool joins = !by_itself && places > 1;
+            by_itself = false;
+            if (waiting.size()) { job = std::move(waiting.front()); waiting.pop_front(); }
+            else if (!next(job, in.empty())) {
+                if (in.empty()) { close_idle(); return; }
+                break;
+            }
+            if (joins && job.pages.size() == 1 && !e->dash) join(job);
+            else if (in.empty()) alone(job);
+            else wait(job);
+        }
+        if (in.size()) step_all();
+    }
 }
 
 bool engine_replay(engine * e, const std::vector<int32_t> & ids, std::string & err) {

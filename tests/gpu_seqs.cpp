@@ -2,6 +2,7 @@
 // shares its steps. Pages of different lengths, in changing order, joining and leaving on the way.
 #include "dec.h"
 #include "engine.h"
+#include "guard.h"
 #include "image.h"
 #include "test.h"
 
@@ -93,12 +94,77 @@ timing together(engine * e, std::vector<const page *> todo, uint32_t slots, size
             runs.erase(runs.begin() + i);
         }
     }
-    for (dec_seq * s : free) dec_seq_close(d, s);
+    for (dec_seq * s : free) dec_seq_close(engine_gpu(e), s);
     CHECK_EQ(wrong, (size_t) 0);
     return t;
 }
 
-void model(const std::string & name, const std::string & lm, const std::string & mm, const std::string & eval, int kv16, size_t limit) {
+// The first steps of an engine: pages join from the smallest to the largest, so every buffer grows under the waiting
+// ones, and the guards of some ban tokens. What each page gets is compared with the page alone afterwards.
+void growing(const std::string & lm, const std::string & mm, const std::string & eval, int kv16) {
+    const size_t steps = 240;
+    std::string err;
+    engine * e = engine_open(lm, mm, 0, err, kv16);
+    CHECK(e != nullptr);
+    if (!e) { fprintf(stderr, "%s\n", err.c_str()); return; }
+    decoder * d = engine_decoder(e);
+    gpu * g = engine_gpu(e);
+    const size_t v = dec_n_vocab(d);
+    ngram_guard guards[4];
+    guards[0].n = 2; guards[2].n = 1; guards[3].n = 3;
+    std::vector<page> pages(4);
+    const char * files[] = { "test-1-positive.png", "test-1-positive.png", "test-multi-grid.jpg", "webpage-tall.png" };
+    for (size_t k = 0; k < pages.size(); k++) CHECK(image_load(eval + files[k], pages[k].img, err));
+    for (int k = 0; k < 2; k++) {   // parts of the page that make one view
+        image_u8 & im = pages[k].img;
+        image_u8 part;
+        part.w = std::min(im.w, 400 + 100 * k); part.h = std::min(im.h, 300);
+        for (int y = 0; y < part.h; y++) part.px.insert(part.px.end(), &im.px[(size_t) y * im.w * 3], &im.px[(size_t) y * im.w * 3] + part.w * 3);
+        im = part;
+    }
+    std::vector<dec_seq *> s;
+    std::vector<int32_t> banned[4];
+    size_t n_banned = 0;
+    for (size_t n = 0; n < steps; n++) {
+        if (n % 40 == 0 && s.size() < pages.size()) {
+            page & p = pages[s.size()];
+            s.push_back(dec_seq_open(d));
+            p.ids = { start(e, p) };
+            dec_seq_swap(d, s.back());
+        }
+        std::vector<dec_ban> ban(s.size());
+        std::vector<int32_t> id(s.size());
+        for (size_t i = 0; i < s.size(); i++) {
+            banned[i].clear();
+            if (guards[i].n) ngram_banned(guards[i], pages[i].ids.data(), pages[i].ids.size(), banned[i]);
+            ban[i] = { banned[i].data(), banned[i].size() };
+            n_banned += banned[i].size();
+        }
+        dec_seqs_next(d, s.data(), (uint32_t) s.size(), ban.data(), id.data());
+        for (size_t i = 0; i < s.size(); i++) {
+            pages[i].hash.push_back(hash(g, s.size() > 1 ? dec_seqs_logits(d) : dec_logits(d), s.size() > 1 ? i : 0, v));
+            pages[i].ids.push_back(id[i]);
+        }
+    }
+    for (dec_seq * q : s) dec_seq_close(g, q);
+    size_t wrong = 0;
+    for (size_t i = 0; i < pages.size(); i++) {
+        page & p = pages[i];
+        std::vector<int32_t> ids = { start(e, p) };
+        while (ids.size() < p.ids.size()) {
+            banned[i].clear();
+            if (guards[i].n) ngram_banned(guards[i], ids.data(), ids.size(), banned[i]);
+            ids.push_back(dec_next(d, banned[i].data(), banned[i].size()));
+            wrong += hash(g, dec_logits(d), 0, v) != p.hash[ids.size() - 2];
+        }
+        CHECK(ids == p.ids);
+    }
+    CHECK_EQ(wrong, (size_t) 0);
+    CHECK(n_banned > 1000);
+    engine_close(e);
+}
+
+void model(const std::string & lm, const std::string & mm, const std::string & eval, int kv16, size_t limit) {
     std::string err;
     engine * e = engine_open(lm, mm, 0, err, kv16);
     CHECK(e != nullptr);
@@ -195,9 +261,14 @@ int main(int argc, char ** argv) {
         return test_result("gpu_seqs");
     }
     const auto want = [&](const char * n) { return only.empty() || only == n; };
-    if (want("v1")) model("v1", ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
-    if (only == "v1-f32") model("v1-f32", ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 0, limit);
-    if (want("unlimited")) model("unlimited", bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1, limit);
-    if (want("v1-q4m")) model("v1-q4m", ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
+    if (only.empty() || only == "growing") {
+        growing(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1);
+        growing(ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1);
+        growing(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1);
+    }
+    if (want("v1")) model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
+    if (only == "v1-f32") model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 0, limit);
+    if (want("unlimited")) model(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1, limit);
+    if (want("v1-q4m")) model(ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
     return test_result("gpu_seqs");
 }
