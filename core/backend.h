@@ -41,6 +41,7 @@ extern int gpu_fail_in;                     // for tests: the n-th allocation fr
 void  gpu_free(gpu * g, gbuf b);            // nothing if it is free already
 void  gpu_write(gpu * g, gbuf b, const void * src, size_t bytes);
 void  gpu_read(gpu * g, gbuf b, void * dst, size_t bytes);   // syncs first
+void  gpu_copy(gpu * g, gbuf from, gbuf to, size_t bytes);
 void  gpu_sync(gpu * g);                    // run what was encoded and wait; Metal throws gpu_error if it failed
 double gpu_last_ms(const gpu * g);          // GPU time of the last sync
 

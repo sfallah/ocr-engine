@@ -1624,7 +1624,10 @@ void op_dec_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32
     }
 }
 
+namespace { void dash_reserve(dec_ops * o); }
+
 void op_dec_seqs_reserve(dec_ops * o, uint32_t n, uint32_t n_keys) {
+    if (o->dm.dash) { dash_reserve(o); n_keys = 1; }   // the rest for the argmax
     if (n <= o->seq_n && n_keys <= o->seq_keys) return;
     gpu * g = o->g;
     n = std::max(n, o->seq_n); n_keys = std::max(n_keys, o->seq_keys);
@@ -1824,11 +1827,9 @@ __device__ __forceinline__ float4 fma4(float w, float4 v, float4 a) {
     return make_float4(fmaf(w, v.x, a.x), fmaf(w, v.y, a.y), fmaf(w, v.z, a.z), fmaf(w, v.w, a.w));
 }
 
-// KBAR[b] for the blocks first..; one warp per block, lane l writes values 4 l .. 4 l + 3
-__global__ void k_dash_summary(uint32_t first, uint32_t n_blk, const float4 * K, const float4 * HEAD, float4 * KBAR) {
+// KBAR[b]: a warp, lane l writes values 4 l .. 4 l + 3
+__device__ __forceinline__ void dash_summary(uint32_t b, const float4 * K, const float4 * HEAD, float4 * KBAR) {
     const uint32_t ti = threadIdx.x;
-    if (blockIdx.x >= n_blk) return;
-    const uint32_t b = first + blockIdx.x;
     const float s = __fmul_rn(dash_dot(K + (size_t) (b * 32 + ti) * 32, HEAD, 32), DASH_INV_SQRT_D);
     const float e = expf(__fsub_rn(s, warp_max(s)));
     const float w = __fdiv_rn(e, dash_pairwise(e));
@@ -1837,24 +1838,26 @@ __global__ void k_dash_summary(uint32_t first, uint32_t n_blk, const float4 * K,
     KBAR[(size_t) b * 32 + ti] = acc;
 }
 
+__global__ void k_dash_summary(uint32_t first, uint32_t n_blk, const float4 * K, const float4 * HEAD, float4 * KBAR) {
+    if (blockIdx.x < n_blk) dash_summary(first + blockIdx.x, K, HEAD, KBAR);
+}
+
 struct dash_route_args { uint32_t pos0, n_pages, n_blocks; float idx_scale, floor, inv_sigma; };
 
-// SEL[t] (dash_sel) of query t; one warp per query, lane l the remote blocks l, l + 32, ...
-__global__ void k_dash_route(dash_route_args a, const float4 * IQ, const float4 * KBAR, const int2 * PAGES, const int * QP, uint32_t * SEL, float * Z) {
+// sel (dash_sel) of the query q at position pos; a warp, lane l the remote blocks l, l + 32, ...; z none or their scores
+__device__ __forceinline__ void dash_route(const dash_route_args & a, uint32_t pos, const float4 * q, const float4 * KBAR, const int2 * PAGES, int qp,
+                                           uint32_t * sel, float * z_out) {
     __shared__ float xs[4096];
     __shared__ unsigned char cs[4096];
-    const uint32_t ti = threadIdx.x, t = blockIdx.x, qb = (a.pos0 + t) / 32, n_rem = qb >= 4 ? qb - 3 : 0;
-    uint32_t * sel = SEL + (size_t) t * 32;
+    const uint32_t ti = threadIdx.x, qb = pos / 32, n_rem = qb >= 4 ? qb - 3 : 0;
     if (n_rem == 0) {
         if (ti == 0) sel[0] = 0;
         return;
     }
-    const int qp = QP[t];
-    const float4 * q = IQ + (size_t) t * 32;
     uint32_t n_cand = 0;
     for (uint32_t b = ti; b < n_rem; b += 32) {
         const float z = __fmul_rn(dash_dot(q, KBAR + (size_t) b * 32, 32), DASH_INV_SQRT_D);
-        if (Z) Z[(size_t) t * a.n_blocks + b] = z;
+        if (z_out) z_out[b] = z;
         const int2 pg = b < a.n_pages ? PAGES[b] : make_int2(-1, -1);
         const bool c = qp >= 0 && pg.x >= 0 && pg.x <= qp && qp <= pg.y;
         xs[b] = __fmul_rn(z, a.idx_scale);
@@ -1919,6 +1922,11 @@ __global__ void k_dash_route(dash_route_args a, const float4 * IQ, const float4 
     }
 }
 
+__global__ void k_dash_route(dash_route_args a, const float4 * IQ, const float4 * KBAR, const int2 * PAGES, const int * QP, uint32_t * SEL, float * Z) {
+    const size_t t = blockIdx.x;
+    dash_route(a, a.pos0 + (uint32_t) t, IQ + t * 32, KBAR, PAGES, QP[t], SEL + t * 32, Z ? Z + t * a.n_blocks : nullptr);
+}
+
 struct dash_attn_args { uint32_t n_embd, n_head, pos0, q0; float scale; };
 
 __device__ __forceinline__ uint32_t dash_window(uint32_t pos) { return pos >= 127 ? pos - 127 : 0; }
@@ -1951,7 +1959,7 @@ __device__ __forceinline__ float4 dash_ld(const T * p, size_t i) { return cvt4(l
 
 // S[q][h][m] = the score of key m of query q0 + q, KP[q][m] its position; one thread per score
 template <typename T>
-__global__ void k_dash_scores(dash_attn_args a, const float4 * Q, const T * K, const uint32_t * SEL, float * S, uint32_t * KP) {
+__device__ __forceinline__ void dash_scores(const dash_attn_args & a, const float4 * Q, const T * K, const uint32_t * SEL, float * S, uint32_t * KP) {
     const uint32_t m = blockIdx.x * blockDim.x + threadIdx.x, h = blockIdx.y, t = a.q0 + blockIdx.z, pos = a.pos0 + t, hd4 = a.n_embd / a.n_head / 4;
     const uint32_t * sel = SEL + (size_t) t * 32;
     if (m >= dash_n_keys(sel, pos)) return;
@@ -1970,7 +1978,7 @@ __global__ void k_dash_scores(dash_attn_args a, const float4 * Q, const T * K, c
 
 // Y[q0 + q][h]: one warp per 8 values of a head, lane l chain l
 template <typename T>
-__global__ void k_dash_mix(dash_attn_args a, const float * S, const uint32_t * KP, const T * V, const uint32_t * SEL, float4 * Y) {
+__device__ __forceinline__ void dash_mix(const dash_attn_args & a, const float * S, const uint32_t * KP, const T * V, const uint32_t * SEL, float4 * Y) {
     const uint32_t ti = threadIdx.x, h = blockIdx.y, t = a.q0 + blockIdx.z, pos = a.pos0 + t, n_key = dash_n_keys(SEL + (size_t) t * 32, pos);
     const uint32_t c4 = a.n_embd / 4, col = h * (c4 / a.n_head) + blockIdx.x * 2;
     const float * s = S + ((size_t) blockIdx.z * a.n_head + h) * DASH_KEYS;
@@ -1994,6 +2002,94 @@ __global__ void k_dash_mix(dash_attn_args a, const float * S, const uint32_t * K
         Y[(size_t) t * c4 + col] = make_float4(__fdiv_rn(y0.x, den), __fdiv_rn(y0.y, den), __fdiv_rn(y0.z, den), __fdiv_rn(y0.w, den));
         Y[(size_t) t * c4 + col + 1] = make_float4(__fdiv_rn(y1.x, den), __fdiv_rn(y1.y, den), __fdiv_rn(y1.z, den), __fdiv_rn(y1.w, den));
     }
+}
+
+template <typename T>
+__global__ void k_dash_scores(dash_attn_args a, const float4 * Q, const T * K, const uint32_t * SEL, float * S, uint32_t * KP) { dash_scores(a, Q, K, SEL, S, KP); }
+
+template <typename T>
+__global__ void k_dash_mix(dash_attn_args a, const float * S, const uint32_t * KP, const T * V, const uint32_t * SEL, float4 * Y) { dash_mix(a, S, KP, V, SEL, Y); }
+
+// ---- a step of several sequences, the query of sequence i in row i
+
+struct dash_seq {
+    const void *   k, * v;
+    const float4 * ik;
+    float4 *       kbar;
+    const float2 * rows;
+    const int2 *   pages;
+    uint32_t       pos, n_pages;
+};
+struct dash_seqs {
+    dash_attn_args  a;
+    dash_route_args r;
+    dash_seq        s[DEC_SEQS];
+
+    __device__ dash_attn_args attn(uint32_t i) const { dash_attn_args x = a; x.pos0 = s[i].pos - i; return x; }
+};
+
+__device__ __forceinline__ void dash_rotate(float * x, uint32_t pairs, float2 cs) {
+    const float x1 = x[0], x2 = x[pairs];
+    x[0] = __fsub_rn(__fmul_rn(x1, cs.x), __fmul_rn(x2, cs.y));
+    x[pairs] = __fadd_rn(__fmul_rn(x2, cs.x), __fmul_rn(x1, cs.y));
+}
+
+// q, k and the router's vectors rotated as k_rope does, then k, v and ik stored
+template <typename T>
+__global__ void k_dash_seqs_rope(dash_seqs A, float * Q, float * K, const float * V, float * IQ, float * IK) {
+    pdl_wait();
+    const uint32_t i = blockIdx.x, c = A.a.n_embd, hd = c / A.a.n_head, pairs = hd / 2;
+    const dash_seq & s = A.s[i];
+    T * KC = (T *) s.k + (size_t) s.pos * c, * VC = (T *) s.v + (size_t) s.pos * c;
+    float * IKC = (float *) s.ik + (size_t) s.pos * DASH_DIM;
+    Q += (size_t) i * c; K += (size_t) i * c; V += (size_t) i * c; IQ += (size_t) i * DASH_DIM; IK += (size_t) i * DASH_DIM;
+    for (uint32_t p = threadIdx.x; p < c / 2; p += blockDim.x) {
+        const uint32_t j = p % pairs, at = p / pairs * hd + j;
+        const float2 cs = s.rows[(size_t) s.pos * pairs + j];
+        dash_rotate(Q + at, pairs, cs);
+        dash_rotate(K + at, pairs, cs);
+        st1(KC + at, K[at]); st1(KC + at + pairs, K[at + pairs]);
+        st1(VC + at, V[at]); st1(VC + at + pairs, V[at + pairs]);
+        if (p >= DASH_DIM / 2) continue;
+        dash_rotate(IQ + p, DASH_DIM / 2, cs);
+        dash_rotate(IK + p, DASH_DIM / 2, cs);
+        IKC[p] = IK[p];
+        IKC[p + DASH_DIM / 2] = IK[p + DASH_DIM / 2];
+    }
+}
+
+// the summary of the block a position completes, then its selection, which never reads that block
+__global__ void k_dash_seqs_route(dash_seqs A, const float4 * IQ, const float4 * HEAD, const int * QP, uint32_t * SEL) {
+    pdl_wait();
+    const uint32_t i = blockIdx.x;
+    const dash_seq & s = A.s[i];
+    if ((s.pos + 1) % DASH_BLOCK == 0) dash_summary(s.pos / DASH_BLOCK, s.ik, HEAD, s.kbar);
+    dash_route_args r = A.r;
+    r.n_pages = s.n_pages;
+    dash_route(r, s.pos, IQ + (size_t) i * 32, s.kbar, s.pages, QP[i], SEL + (size_t) i * 32, nullptr);
+}
+
+template <typename T>
+__global__ void k_dash_seqs_scores(dash_seqs A, const float4 * Q, const uint32_t * SEL, float * S, uint32_t * KP) {
+    pdl_wait();
+    dash_scores(A.attn(blockIdx.z), Q, (const T *) A.s[blockIdx.z].k, SEL, S, KP);
+}
+
+template <typename T>
+__global__ void k_dash_seqs_mix(dash_seqs A, const float * S, const uint32_t * KP, const uint32_t * SEL, float4 * Y) {
+    pdl_wait();
+    dash_mix(A.attn(blockIdx.z), S, KP, (const T *) A.s[blockIdx.z].v, SEL, Y);
+}
+
+static_assert(sizeof(dash_seqs) <= 3500, "kernel arguments are limited to 4 KB");
+
+void dash_reserve(dec_ops * o) {
+    if (o->dash_s.id) return;
+    const gbuf kp = gpu_alloc(o->g, (size_t) DASH_Q_BLOCK * DASH_KEYS * 4);
+    const gbuf s = gpu_try_alloc(o->g, (size_t) DASH_Q_BLOCK * o->dm.n_head * DASH_KEYS * 4);
+    if (!s.id) { gpu_free(o->g, kp); throw gpu_error("not enough GPU memory for the routed attention"); }
+    o->dash_kp = kp;
+    o->dash_s = s;
 }
 
 } // namespace
@@ -2025,10 +2121,7 @@ void op_dec_dash_route(dec_ops * o, gbuf iq, gbuf kbar, gbuf pages, gbuf qpage, 
 void op_dec_dash_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n, uint32_t pos0, bool kv16) {
     gpu * g = o->g;
     const uint32_t H = o->dm.n_head, hd = o->dm.n_embd / H;
-    if (!o->dash_s.id) {   // the first call is a prefill's, before any step is recorded
-        o->dash_s = gpu_alloc(g, (size_t) DASH_Q_BLOCK * H * DASH_KEYS * 4);
-        o->dash_kp = gpu_alloc(g, (size_t) DASH_Q_BLOCK * DASH_KEYS * 4);
-    }
+    dash_reserve(o);   // the first call is a prefill's, before any step is recorded
     cudaStream_t s = cuda_stream(g);
     for (uint32_t q0 = 0; q0 < n; q0 += DASH_Q_BLOCK) {
         const uint32_t nq = std::min(DASH_Q_BLOCK, n - q0);
@@ -2045,6 +2138,34 @@ void op_dec_dash_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uin
         }
         CUDA_LAUNCHED();
     }
+}
+
+void op_dec_dash_seqs(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf iq, gbuf ik, gweight gq, gweight gk, gweight head, gbuf qpage, gbuf sel,
+                      const dec_dash_at * at, const dec_dash_scale & r, gbuf y, uint32_t n, float eps, bool kv16) {
+    gpu * g = o->g;
+    const uint32_t c = o->dm.n_embd, H = o->dm.n_head, hd = c / H;
+    require(n <= DEC_SEQS && o->dash_s.id && hd == DASH_DIM, "a step the routed attention is not reserved for");
+    dash_seqs A = {};
+    A.a = { c, H, 0, 0, (float) (1.0 / std::sqrt((double) hd)) };
+    A.r = { 0, 0, 0, r.idx_scale, r.floor, r.inv_sigma };
+    for (uint32_t i = 0; i < n; i++) {
+        require(at[i].pos < 4096 * DASH_BLOCK, "the routed attention takes 4096 blocks at most");
+        A.s[i] = { cuda_ptr<void>(g, at[i].k), cuda_ptr<void>(g, at[i].v), cuda_ptr<float4>(g, at[i].ik), cuda_ptr<float4>(g, at[i].kbar),
+                   cuda_ptr<float2>(g, at[i].rows), at[i].pages.id ? cuda_ptr<int2>(g, at[i].pages) : nullptr, at[i].pos, at[i].n_pages };
+    }
+    pdl_launch(g, k_norm, dim3((n + 7) / 8), dim3(256), 0, cuda_ptr(g, iq), cuda_ptr(g, gq.b), cuda_ptr(g, iq), n, DASH_DIM, eps);
+    pdl_launch(g, k_norm, dim3((n + 7) / 8), dim3(256), 0, cuda_ptr(g, ik), cuda_ptr(g, gk.b), cuda_ptr(g, ik), n, DASH_DIM, eps);
+    float * S = cuda_ptr(g, o->dash_s);
+    uint32_t * KP = cuda_ptr<uint32_t>(g, o->dash_kp), * SEL = cuda_ptr<uint32_t>(g, sel);
+    const auto run = [&](auto t) {
+        using T = decltype(t);
+        pdl_launch(g, k_dash_seqs_rope<T>, dim3(n), dim3(128), 0, A, cuda_ptr(g, q), cuda_ptr(g, k), cuda_ptr(g, v), cuda_ptr(g, iq), cuda_ptr(g, ik));
+        pdl_launch(g, k_dash_seqs_route, dim3(n), dim3(32), 0, A, cuda_ptr<float4>(g, iq), cuda_ptr<float4>(g, head.b), cuda_ptr<int>(g, qpage), SEL);
+        pdl_launch(g, k_dash_seqs_scores<T>, dim3(DASH_KEYS / 128, H, n), dim3(128), 0, A, cuda_ptr<float4>(g, q), SEL, S, KP);
+        pdl_launch(g, k_dash_seqs_mix<T>, dim3(hd / 8, H, n), dim3(32), 0, A, S, KP, SEL, cuda_ptr<float4>(g, y));
+    };
+    if (kv16) run(__half{}); else run(0.0f);
+    CUDA_LAUNCHED();
 }
 
 } // namespace eng

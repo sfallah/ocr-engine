@@ -339,7 +339,19 @@ void op_dec_argmax(dec_ops * o, gbuf logits, gbuf ban, uint32_t n_banned, gbuf i
 
 static gbuf row_of(gbuf b, uint64_t row, uint32_t bytes) { return { b.id, b.offset + row * bytes }; }
 
+static const uint32_t DASH_KEYS = DASH_WINDOW + DASH_KEEP * DASH_BLOCK;
+
+static void dash_reserve(dec_ops * o) {
+    if (o->dash_s.id) return;
+    const gbuf kp = gpu_alloc(o->g, (size_t) Q_BLOCK * DASH_KEYS * 4);
+    const gbuf s = gpu_try_alloc(o->g, (size_t) Q_BLOCK * o->dm.n_head * DASH_KEYS * 4);
+    if (!s.id) { gpu_free(o->g, kp); throw gpu_error("not enough GPU memory for the routed attention"); }
+    o->dash_kp = kp;
+    o->dash_s = s;
+}
+
 void op_dec_seqs_reserve(dec_ops * o, uint32_t n, uint32_t n_keys) {
+    if (o->dm.dash) { dash_reserve(o); return; }
     const size_t need = (size_t) n * o->dm.n_head * n_keys * 4;
     if (need <= o->scores_cap) return;
     gpu_free(o->g, o->scores);
@@ -403,17 +415,53 @@ void op_dec_dash_route(dec_ops * o, gbuf iq, gbuf kbar, gbuf pages, gbuf qpage, 
 
 void op_dec_dash_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n, uint32_t pos0, bool kv16) {
     gpu * g = o->g;
-    const uint32_t n_head = o->dm.n_head, hd = o->dm.n_embd / n_head, keys = DASH_WINDOW + DASH_KEEP * DASH_BLOCK;
-    if (!o->dash_s.id) {
-        o->dash_s = gpu_alloc(g, (size_t) Q_BLOCK * n_head * keys * 4);
-        o->dash_kp = gpu_alloc(g, (size_t) Q_BLOCK * keys * 4);
-    }
+    const uint32_t n_head = o->dm.n_head, hd = o->dm.n_embd / n_head;
+    dash_reserve(o);
     for (uint32_t q0 = 0; q0 < n; q0 += Q_BLOCK) {
         const uint32_t nq = std::min(Q_BLOCK, n - q0);
         const DashAttnArgs a = { o->dm.n_embd, n_head, pos0, q0, (float) (1.0 / std::sqrt((double) hd)) };
-        metal_grid(bind(g, a, { q, k, sel, o->dash_s, o->dash_kp }), kernel(g, kv16 ? "dash_scores_f16" : "dash_scores"), keys, n_head, nq);
+        metal_grid(bind(g, a, { q, k, sel, o->dash_s, o->dash_kp }), kernel(g, kv16 ? "dash_scores_f16" : "dash_scores"), DASH_KEYS, n_head, nq);
         metal_groups(bind(g, a, { o->dash_s, o->dash_kp, v, sel, y }), kernel(g, kv16 ? "dash_mix_f16" : "dash_mix"), hd / 8, n_head, nq);
     }
+}
+
+void op_dec_dash_seqs(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf iq, gbuf ik, gweight gq, gweight gk, gweight head, gbuf qpage, gbuf sel,
+                      const dec_dash_at * at, const dec_dash_scale & r, gbuf y, uint32_t n, float eps, bool kv16) {
+    gpu * g = o->g;
+    const uint32_t c = o->dm.n_embd, f32 = c * 4, cell = c * (kv16 ? 2 : 4), key = DASH_DIM * 4, n_head = o->dm.n_head, hd = c / n_head;
+    metal_parallel(g, true);
+    op_rmsnorm(g, iq, gq, iq, n, DASH_DIM, eps);
+    op_rmsnorm(g, ik, gk, ik, n, DASH_DIM, eps);
+    metal_barrier(g);
+    for (uint32_t i = 0; i < n; i++) {
+        op_dec_rope(o, at[i].rows, row_of(q, i, f32), row_of(k, i, f32), 1, at[i].pos);
+        const RopeArgs a = { DASH_DIM, DASH_DIM, at[i].pos };
+        metal_grid(bind(g, a, { at[i].rows, row_of(iq, i, key), row_of(ik, i, key) }), kernel(g, "rope"), DASH_DIM / 2, 1, 2);
+    }
+    metal_barrier(g);
+    for (uint32_t i = 0; i < n; i++) {
+        const dec_dash_at & s = at[i];
+        metal_grid(bind(g, 0u, { row_of(k, i, f32), row_of(v, i, f32), row_of(s.k, s.pos, cell), row_of(s.v, s.pos, cell) }),
+                   kernel(g, kv16 ? "store_kv" : "store_kv_f32"), c / 4, 1);
+        metal_grid(bind(g, 0u, { row_of(ik, i, key), row_of(s.ik, s.pos, key) }), kernel(g, "store_row"), DASH_DIM / 4, 1);
+    }
+    metal_barrier(g);
+    for (uint32_t i = 0; i < n; i++)
+        if ((at[i].pos + 1) % DASH_BLOCK == 0) op_dec_dash_summary(o, at[i].ik, head, at[i].kbar, at[i].pos / DASH_BLOCK, 1);
+    metal_barrier(g);
+    for (uint32_t i = 0; i < n; i++)
+        op_dec_dash_route(o, row_of(iq, i, key), at[i].kbar, at[i].pages, row_of(qpage, i, 4), row_of(sel, i, sizeof(dash_sel)), {}, 1, at[i].pos, at[i].n_pages,
+                          at[i].pos / DASH_BLOCK + 1, r.idx_scale, r.floor, r.inv_sigma);
+    for (bool mix : { false, true }) {
+        metal_barrier(g);
+        for (uint32_t i = 0; i < n; i++) {
+            const DashAttnArgs a = { c, n_head, at[i].pos, 0, (float) (1.0 / std::sqrt((double) hd)) };
+            const gbuf s = row_of(o->dash_s, i, n_head * DASH_KEYS * 4), kp = row_of(o->dash_kp, i, DASH_KEYS * 4), si = row_of(sel, i, sizeof(dash_sel));
+            if (!mix) metal_grid(bind(g, a, { row_of(q, i, f32), at[i].k, si, s, kp }), kernel(g, kv16 ? "dash_scores_f16" : "dash_scores"), DASH_KEYS, n_head, 1);
+            else metal_groups(bind(g, a, { s, kp, at[i].v, si, row_of(y, i, f32) }), kernel(g, kv16 ? "dash_mix_f16" : "dash_mix"), hd / 8, n_head, 1);
+        }
+    }
+    metal_parallel(g, false);
 }
 
 } // namespace eng

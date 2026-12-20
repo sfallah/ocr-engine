@@ -43,6 +43,8 @@ int gpu_fail_in = 0;
 
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
     if (gpu_fail_in < 0 ? gpu_fail_in++ : gpu_fail_in && --gpu_fail_in == 0) return {};
+    // past this size the system swaps before it refuses
+    if (g->dev.currentAllocatedSize + bytes > g->dev.recommendedMaxWorkingSetSize) return {};
     id<MTLBuffer> b = [g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared];
     return b ? add_buffer(g, b) : gbuf{};
 }
@@ -60,15 +62,20 @@ void gpu_free(gpu * g, gbuf b) {
     g->free_ids.push_back(b.id);
 }
 
-void gpu_write(gpu * g, gbuf b, const void * src, size_t bytes) {
+// contents leaves the buffer in the autorelease pool
+void gpu_write(gpu * g, gbuf b, const void * src, size_t bytes) { @autoreleasepool {
     gpu_sync(g);
     memcpy((uint8_t *) g->bufs[b.id].contents + b.offset, src, bytes);
-}
+} }
 
-void gpu_read(gpu * g, gbuf b, void * dst, size_t bytes) {
+void gpu_read(gpu * g, gbuf b, void * dst, size_t bytes) { @autoreleasepool {
     gpu_sync(g);
     memcpy(dst, (const uint8_t *) g->bufs[b.id].contents + b.offset, bytes);
-}
+} }
+
+void gpu_copy(gpu * g, gbuf from, gbuf to, size_t bytes) { @autoreleasepool {
+    gpu_read(g, from, (uint8_t *) g->bufs[to.id].contents + to.offset, bytes);
+} }
 
 // Metal hands out autoreleased command buffers and encoders, and a C++ program has no pool that drains them
 void gpu_sync(gpu * g) { @autoreleasepool {

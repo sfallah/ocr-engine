@@ -17,9 +17,12 @@ namespace {
 
 struct page {
     image_u8             img;
+    std::vector<image_u8> more;   // the pages after it
     std::vector<int32_t> ids;
     std::vector<uint64_t> hash;   // of the logits each token after the first was chosen from, read alone
 };
+
+bool routed(const std::string & lm) { return lm.find("unlimited-ocr-2") != std::string::npos; }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -29,7 +32,9 @@ int32_t start(engine * e, const page & p) {
     q.max_new_tokens = 0;
     ocr_result r;
     std::string err;
-    CHECK(engine_ocr(e, p.img, q, r, err));
+    std::vector<image_u8> all = { p.img };
+    all.insert(all.end(), p.more.begin(), p.more.end());
+    CHECK(engine_ocr_pages(e, all, q, r, err));
     return dec_next(engine_decoder(e), nullptr, 0);
 }
 
@@ -104,6 +109,7 @@ timing together(engine * e, std::vector<const page *> todo, uint32_t slots, size
 void growing(const std::string & lm, const std::string & mm, const std::string & eval, int kv16) {
     const size_t steps = 240;
     std::string err;
+    dec_seq_start = routed(lm) ? 64 : 4096;   // its caches grow again and again
     engine * e = engine_open(lm, mm, 0, err, kv16);
     CHECK(e != nullptr);
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return; }
@@ -166,16 +172,21 @@ void growing(const std::string & lm, const std::string & mm, const std::string &
 
 void model(const std::string & lm, const std::string & mm, const std::string & eval, int kv16, size_t limit) {
     std::string err;
+    dec_seq_start = routed(lm) ? 64 : 4096;
     engine * e = engine_open(lm, mm, 0, err, kv16);
     CHECK(e != nullptr);
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return; }
     decoder * d = engine_decoder(e);
     gpu * g = engine_gpu(e);
-    std::vector<page> pages(4);
-    const char * files[] = { "webpage-tall.png", "test-multi-grid.jpg", "test-1-positive.png", "paper-tables.png" };
+    std::vector<page> pages(routed(lm) ? 5 : 4);
+    const char * files[] = { "webpage-tall.png", "test-multi-grid.jpg", "test-1-positive.png", "paper-tables.png", "uocr2-paper-p1.png" };
     for (size_t k = 0; k < pages.size(); k++) {
         page & p = pages[k];
         CHECK(image_load(eval + files[k], p.img, err));
+        if (k == 4) {
+            p.more.resize(1);
+            CHECK(image_load(eval + "uocr2-paper-p2.png", p.more[0], err));
+        }
         for (bool check : { false, true }) {
             std::vector<int32_t> ids = { start(e, p) };
             while (ids.size() < limit && ids.back() != 1) {
@@ -198,7 +209,7 @@ void model(const std::string & lm, const std::string & mm, const std::string & e
 // in step pick the same experts
 void speed(const std::string & lm, const std::string & mm, const std::string & dir, size_t n_pages, std::vector<uint32_t> places, bool brief) {
     std::string err;
-    engine * e = engine_open(lm, mm, 0, err, 1);
+    engine * e = engine_open(lm, mm, 0, err, -1);
     CHECK(e != nullptr);
     if (!e) return;
     decoder * d = engine_decoder(e);
@@ -257,7 +268,7 @@ int main(int argc, char ** argv) {
         std::vector<uint32_t> places;
         for (int i = 7; i < argc; i++) places.push_back(atoi(argv[i]));
         if (places.empty()) places = { 1, 2, 4, 8, 16 };
-        speed(m + only, ds + "mmproj-deepseek-ocr-bf16.gguf", argv[5], atoi(argv[6]), places, limit > 0);
+        speed(m + only, only.find("unlimited-ocr-2") == std::string::npos ? ds + "mmproj-deepseek-ocr-bf16.gguf" : bd + "mmproj-unlimited-ocr-2-bf16.gguf", argv[5], atoi(argv[6]), places, limit > 0);
         return test_result("gpu_seqs");
     }
     const auto want = [&](const char * n) { return only.empty() || only == n; };
@@ -265,10 +276,14 @@ int main(int argc, char ** argv) {
         growing(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1);
         growing(ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1);
         growing(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1);
+        growing(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0);
     }
     if (want("v1")) model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
     if (only == "v1-f32") model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 0, limit);
     if (want("unlimited")) model(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1, limit);
+    if (want("unlimited2")) model(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0, limit);
+    if (want("unlimited2-f16")) model(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 1, std::min<size_t>(limit, 400));
+    if (only == "unlimited2-growing") growing(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0);
     if (want("v1-q4m")) model(ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
     return test_result("gpu_seqs");
 }

@@ -122,7 +122,8 @@ int main(int argc, char ** argv) {
           { { "webpage-tall.png" }, { "test-multi-grid.jpg" }, { "test-1-positive.png" }, { "paper-tables.png" }, { "test-1.jpeg" } } },
         { "unlimited", "baidu/unlimited-ocr-bf16.gguf", "baidu/mmproj-unlimited-ocr-bf16.gguf",
           { { "test-multi-grid.jpg" }, { "test-1-positive.png" }, { "test-1-positive.png", "test-multi-grid.jpg" } } },
-        { "unlimited2", "baidu/unlimited-ocr-2-bf16.gguf", "baidu/mmproj-unlimited-ocr-2-bf16.gguf", { { "test-1-positive.png" } } },
+        { "unlimited2", "baidu/unlimited-ocr-2-bf16.gguf", "baidu/mmproj-unlimited-ocr-2-bf16.gguf",
+          { { "test-multi-grid.jpg" }, { "test-1-positive.png" }, { "test-1-positive.png", "test-multi-grid.jpg" } } },
     };
     const std::string p1 = "uocr2-paper-p1.png", p2 = "uocr2-paper-p2.png", one = "test-1-positive.png";
     const std::vector<card> cards[] = {
@@ -160,7 +161,7 @@ int main(int argc, char ** argv) {
 
         for (size_t clients : { 8, 16 }) {
             o.places = (uint32_t) clients;
-            const size_t per = first ? 2 : 1, n = docs.size() == 1 ? 2 : clients;
+            const size_t per = first ? 2 : 1, n = clients;
             std::vector<reply> got(n * per);
             with_server(e, o, [&](int port, std::atomic<bool> &) {
                 std::vector<std::thread> ts;

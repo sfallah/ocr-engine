@@ -25,6 +25,14 @@ struct layer_w {
 
 } // namespace
 
+uint32_t dec_seq_start = 4096;
+
+// the pages of a prompt, for the routed attention
+struct dec_pages {
+    page_layout lay;
+    std::vector<uint8_t> has_page;   // the prompt has an image block of the page
+};
+
 struct dec_seq {
     uint32_t n_ctx = 0;
     gbuf     kc, vc;             // [n_layer][dec_rows(n_ctx)][n_embd], keys rotated; f32 or f16
@@ -32,20 +40,28 @@ struct dec_seq {
     uint32_t n_ref = 0;          // the first of them keep their rows of the cache, the later ones share the rows after them as a ring
     uint32_t n_end = 0;          // where the sequence ends
     int32_t  pending = -1;       // chosen token that is not a position yet
+
+    // routed attention (Unlimited-OCR-2)
+    gbuf        rows;            // [dec_rows(n_ctx)][head_dim / 2] (cos, sin) of the page coordinates
+    gbuf        ikc, kbar;       // [n_layer][dec_rows(n_ctx)][128] router keys, [n_layer][n_ctx / 32 + 1][128] summaries
+    gbuf        pages;           // [prompt blocks] int2
+    size_t      pages_cap = 0;
+    page_cursor cur, cur_before; // at the latest position, and before the latest step
+    std::shared_ptr<const dec_pages> of;
 };
 
 struct decoder : dec_seq {       // the sequence it computes on
     gpu *     g = nullptr;
     dec_ops * ops = nullptr;
     uint32_t  n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_ff_exp = 0;
-    uint32_t  win = 0, n_seq = 0;   // sliding window, 0 for none; the longest sequence, n_ctx or with a window the model's context
+    uint32_t  win = 0, n_seq = 0;   // sliding window, 0 for none; the longest sequence: n_ctx as opened, with a window the model's context
     float     eps = 0;
     bool      keep = false, keep_picks = false;
     bool      kv16 = false;   // f16 cache
     std::vector<layer_w> layers;
     gweight   tok_embd, out_norm, head, newline, separator;
 
-    gbuf   rope;                 // [n_seq][head_dim / 2] (cos, sin)
+    gbuf   rope;                 // [n_seq][head_dim / 2] (cos, sin), none with routed attention
     gbuf   hn, logits, id, slot1, ban;
     size_t ban_cap = 0;
 
@@ -66,18 +82,12 @@ struct decoder : dec_seq {       // the sequence it computes on
     double   prof_ms[DEC_T_COUNT] = {};
     dec_watcher watch;
 
-    // routed attention (Unlimited-OCR-2): the rotation table holds the rows of the sequence's page coordinates
+    // routed attention
     bool        dash = false;
     int32_t     page_id = -1, image_id = -1;
     float       dash_eps = 0, inv_sigma = 1;
     std::vector<float> idx_scale, floor;   // per layer
     page_rope   prope;
-    page_layout lay;                       // of the prompt
-    page_cursor cur, cur_before;           // at the latest position, and before the latest step
-    std::vector<uint8_t> has_page;         // the prompt has an image block of the page
-    gbuf        ikc, kbar;                 // [n_layer][dec_rows(n_ctx)][128] router keys, [n_layer][n_ctx / 32 + 1][128] summaries
-    gbuf        pages;                     // [prompt blocks] int2
-    size_t      pages_cap = 0;
     gbuf        iq, qp, dsel;              // scratch: router queries, query pages, selections
 };
 
@@ -95,16 +105,18 @@ uint32_t cache_row(const decoder * d, uint32_t pos) { return pos < d->n_ref ? po
 // rows after them hold the window.
 void begin(decoder * d, uint32_t n_ref) {
     d->n_ref = std::min(n_ref, d->n_ctx);
-    d->n_end = d->win && d->n_ctx - d->n_ref >= d->win ? d->n_seq : d->n_ctx;
+    d->n_end = d->dash || (d->win && d->n_ctx - d->n_ref >= d->win) ? d->n_seq : d->n_ctx;
 }
 
 gbuf hidden(const decoder * d, uint32_t i) { return d->hid[d->keep ? i : i & 1]; }
 
-gbuf ikc(const decoder * d, uint32_t il, uint32_t row) { return at(d->ikc, ((size_t) il * dec_rows(d->n_ctx) + row) * DASH_DIM); }
-gbuf kbar(const decoder * d, uint32_t il) { return at(d->kbar, (size_t) il * (d->n_ctx / DASH_BLOCK + 1) * DASH_DIM); }
+gbuf ikc(const dec_seq * s, uint32_t il, uint32_t row) { return at(s->ikc, ((size_t) il * dec_rows(s->n_ctx) + row) * DASH_DIM); }
+gbuf kbar(const dec_seq * s, uint32_t il) { return at(s->kbar, (size_t) il * (s->n_ctx / DASH_BLOCK + 1) * DASH_DIM); }
+
+const gbuf & rotation(const decoder * d) { return d->dash ? d->rows : d->rope; }
 
 // the query page the route gets: none if no image block of the prompt holds it (every block is a candidate then)
-int32_t route_page(const decoder * d, int32_t q) { return q >= 0 && (size_t) q < d->has_page.size() && d->has_page[q] ? q : -1; }
+int32_t route_page(const dec_pages & p, int32_t q) { return q >= 0 && (size_t) q < p.has_page.size() && p.has_page[q] ? q : -1; }
 
 void rope_row(const decoder * d, int32_t tok, int32_t page, float * row) {
     float cs[64], sn[64];
@@ -168,14 +180,14 @@ void attend(decoder * d, uint32_t il, gbuf r, gbuf y, uint32_t n, uint32_t pos0)
 void router_vectors(decoder * d, const layer_w & w, gbuf xn, gbuf iq, gbuf ik, uint32_t n, uint32_t pos0) {
     op_dec_linear(d->ops, xn, w.dq, iq, {}, n, d->n_embd, DASH_DIM);
     op_dec_linear(d->ops, xn, w.dk, ik, {}, n, d->n_embd, DASH_DIM);
-    op_dec_dash_qk(d->ops, iq, w.dq_norm, ik, w.dk_norm, d->rope, n, pos0, d->dash_eps);
+    op_dec_dash_qk(d->ops, iq, w.dq_norm, ik, w.dk_norm, rotation(d), n, pos0, d->dash_eps);
 }
 
 // the summaries of the blocks positions pos0.. complete, then the selections of their queries
 void route(decoder * d, uint32_t il, gbuf iq, gbuf keys, gbuf sel, gbuf z, uint32_t n, uint32_t pos0) {
     const uint32_t first = pos0 / DASH_BLOCK, end = (pos0 + n) / DASH_BLOCK;
     op_dec_dash_summary(d->ops, keys, d->layers[il].dhead, kbar(d, il), first, end - first);
-    op_dec_dash_route(d->ops, iq, kbar(d, il), d->pages, d->qp, sel, z, n, pos0, (uint32_t) d->lay.blk_min.size(), (pos0 + n + DASH_BLOCK - 1) / DASH_BLOCK,
+    op_dec_dash_route(d->ops, iq, kbar(d, il), d->pages, d->qp, sel, z, n, pos0, (uint32_t) d->of->lay.blk_min.size(), (pos0 + n + DASH_BLOCK - 1) / DASH_BLOCK,
                       d->idx_scale[il], d->floor[il], d->inv_sigma);
 }
 
@@ -189,7 +201,7 @@ void attention(decoder * d, uint32_t il, gbuf xn, gbuf r, gbuf y, uint32_t n, ui
     op_dec_linear(d->ops, xn, w.q, d->q, {}, n, c, c);
     op_dec_linear(d->ops, xn, w.k, k, {}, n, c, c);
     op_dec_linear(d->ops, xn, w.v, v, {}, n, c, c);
-    op_dec_rope(d->ops, d->rope, d->q, k, n, pos0);
+    op_dec_rope(d->ops, rotation(d), d->q, k, n, pos0);
     if (d->kv16) op_dec_store_kv(d->ops, k, v, kc, vc, n);
     mark(d, DEC_T_QKV);
     if (d->dash) {
@@ -281,7 +293,7 @@ void layer(decoder * d, uint32_t il, gbuf x, gbuf y, uint32_t n, uint32_t pos0) 
     if (d->keep_picks) d->sel = at(d->picks, (size_t) il * n * d->n_used);
     if (n == 1 && !d->dash) {
         const uint32_t r = cache_row(d, pos0);
-        op_dec_attn_in_step(d->ops, x, w.attn_norm, d->xn, w.q, w.k, w.v, d->rope, d->q, cache(d, d->kc, il, r), cache(d, d->vc, il, r), pos0);
+        op_dec_attn_in_step(d->ops, x, w.attn_norm, d->xn, w.q, w.k, w.v, rotation(d), d->q, cache(d, d->kc, il, r), cache(d, d->vc, il, r), pos0);
         mark(d, DEC_T_QKV);
         attend(d, il, x, d->x1, n, pos0);
     } else {
@@ -312,51 +324,104 @@ void forward(decoder * d, uint32_t n, uint32_t pos0) {
     d->n_pos = pos0 + n;
 }
 
+void seq_free(gpu * g, dec_seq & s) {
+    for (gbuf * b : { &s.kc, &s.vc, &s.rows, &s.ikc, &s.kbar }) { gpu_free(g, *b); *b = {}; }
+}
+
+// the buffers of a sequence of up to n_ctx positions, all or none
+void seq_alloc(const decoder * d, dec_seq & s) {
+    const size_t L = d->n_layer, rows = dec_rows(s.n_ctx), kv = L * rows * d->n_embd * (d->kv16 ? 2 : 4);
+    std::vector<std::pair<gbuf *, size_t>> need = { { &s.kc, kv }, { &s.vc, kv } };
+    if (d->dash) need.insert(need.end(), { { &s.rows, rows * DASH_DIM * 4 }, { &s.ikc, L * rows * DASH_DIM * 4 }, { &s.kbar, L * (s.n_ctx / DASH_BLOCK + 1) * DASH_DIM * 4 } });
+    for (auto & [b, bytes] : need) {
+        *b = gpu_try_alloc(d->g, bytes);
+        if (b->id) continue;
+        seq_free(d->g, s);
+        s.n_ctx = 0;
+        throw gpu_error("not enough GPU memory for the cache of a sequence");
+    }
+}
+
+// With routed attention the longest sequence takes 4 GB: a cache has dec_seq_start positions and grows.
+
+// room for a prompt of n positions and some after it, the contents dropped; a much larger cache is given back
+void seq_fit(decoder * d, uint32_t n) {
+    const uint32_t want = std::min(d->n_seq, (uint32_t) dec_rows(std::max(dec_seq_start, n + dec_seq_start / 4)));
+    if (d->n_ctx >= std::min(n + 1, d->n_seq) && d->n_ctx <= 2 * want) return;
+    seq_free(d->g, *d);
+    d->n_ctx = want;
+    seq_alloc(d, *d);
+}
+
+// room for the next position of s
+void seq_grow(const decoder * d, dec_seq & s) {
+    if (!d->dash || s.n_pos < s.n_ctx || s.n_pos >= d->n_seq) return;
+    dec_seq t;
+    t.n_ctx = std::min(d->n_seq, 2 * s.n_ctx);
+    seq_alloc(d, t);
+    const size_t c = (size_t) d->n_embd * (d->kv16 ? 2 : 4), from = dec_rows(s.n_ctx), to = dec_rows(t.n_ctx);
+    const auto copy = [&](gbuf a, gbuf b, size_t row) {
+        for (size_t il = 0; il < d->n_layer; il++) gpu_copy(d->g, { a.id, a.offset + il * from * row }, { b.id, b.offset + il * to * row }, s.n_pos * row);
+    };
+    copy(s.kc, t.kc, c);
+    copy(s.vc, t.vc, c);
+    copy(s.ikc, t.ikc, DASH_DIM * 4);
+    for (uint32_t il = 0; il < d->n_layer; il++) gpu_copy(d->g, kbar(&s, il), kbar(&t, il), (size_t) (s.n_pos / DASH_BLOCK) * DASH_DIM * 4);
+    gpu_copy(d->g, s.rows, t.rows, (size_t) s.n_pos * DASH_DIM * 4);
+    seq_free(d->g, s);
+    s.n_ctx = t.n_ctx; s.kc = t.kc; s.vc = t.vc; s.rows = t.rows; s.ikc = t.ikc; s.kbar = t.kbar;
+}
+
 // the page coordinates of ids: rotation rows and query pages of every position, page ranges of the prompt's blocks
 bool coords(decoder * d, const int32_t * ids, uint32_t n, uint32_t n_ref, std::string & err) {
     n_ref = std::min(n_ref, n);
+    seq_fit(d, n);
     std::vector<uint8_t> img(n_ref);
+    const auto now = std::make_shared<dec_pages>();
     for (uint32_t i = 0; i < n_ref; i++) img[i] = ids[i] == d->image_id;
-    if (!page_layout_build(ids, img.data(), n_ref, d->page_id, DASH_BLOCK, d->lay, err)) return false;
-    const page_layout & l = d->lay;
-    d->has_page.assign(l.n_pages + 1, 0);
+    if (!page_layout_build(ids, img.data(), n_ref, d->page_id, DASH_BLOCK, now->lay, err)) return false;
+    const page_layout & l = now->lay;
+    now->has_page.assign(l.n_pages + 1, 0);
     for (size_t b = 0; b < l.blk_min.size(); b++)
-        for (int32_t p = l.blk_min[b]; p >= 0 && p <= l.blk_max[b]; p++) d->has_page[p] = 1;
+        for (int32_t p = l.blk_min[b]; p >= 0 && p <= l.blk_max[b]; p++) now->has_page[p] = 1;
     std::vector<float> tab((size_t) n * 128);
     std::vector<int32_t> qp(n);
     for (uint32_t t = 0; t < n_ref; t++) {
         rope_row(d, l.tok[t], l.page[t], &tab[(size_t) t * 128]);
-        qp[t] = route_page(d, l.query_page[t]);
+        qp[t] = route_page(*now, l.query_page[t]);
     }
     d->cur = page_cursor_start(l);
     for (uint32_t t = n_ref; t < n; t++) {   // generated positions: the decode state machine
         page_advance(l, d->cur, ids[t], d->page_id);
         rope_row(d, d->cur.tok, d->cur.page, &tab[(size_t) t * 128]);
-        qp[t] = route_page(d, page_query(l, d->cur));
+        qp[t] = route_page(*now, page_query(l, d->cur));
     }
     d->cur_before = d->cur;
     std::vector<int32_t> pg;
     for (size_t b = 0; b < l.blk_min.size(); b++) { pg.push_back(l.blk_min[b]); pg.push_back(l.blk_max[b]); }
     if (pg.size() > d->pages_cap) {
         gpu_free(d->g, d->pages);
+        d->pages = {};
+        d->pages_cap = 0;
+        d->pages = gpu_alloc(d->g, pg.size() * 4);
         d->pages_cap = pg.size();
-        d->pages = gpu_alloc(d->g, d->pages_cap * 4);
     }
     gpu_write(d->g, d->pages, pg.data(), pg.size() * 4);
-    gpu_write(d->g, d->rope, tab.data(), tab.size() * 4);
+    gpu_write(d->g, d->rows, tab.data(), tab.size() * 4);
+    d->of = now;
     gpu_write(d->g, d->qp, qp.data(), qp.size() * 4);
     return true;
 }
 
-// a decode step at position pos holds id: its rotation row and query page
-void step_coords(decoder * d, int32_t id, uint32_t pos) {
-    d->cur_before = d->cur;
-    page_advance(d->lay, d->cur, id, d->page_id);
+// a decode step, row i of it: the next position of s holds id, its rotation row and query page
+void step_coords(decoder * d, dec_seq * s, int32_t id, uint32_t i) {
+    s->cur_before = s->cur;
+    page_advance(s->of->lay, s->cur, id, d->page_id);
     float row[128];
-    rope_row(d, d->cur.tok, d->cur.page, row);
-    const int32_t qp = route_page(d, page_query(d->lay, d->cur));
-    gpu_write(d->g, at(d->rope, (size_t) pos * 128), row, sizeof row);
-    gpu_write(d->g, d->qp, &qp, 4);
+    rope_row(d, s->cur.tok, s->cur.page, row);
+    const int32_t qp = route_page(*s->of, page_query(s->of->lay, s->cur));
+    gpu_write(d->g, at(s->rows, (size_t) s->n_pos * 128), row, sizeof row);
+    gpu_write(d->g, at(d->qp, i), &qp, 4);
 }
 
 } // namespace
@@ -473,9 +538,9 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
     d->newline = mm.tensor("v.image_newline") ? tensor(mm, mm_buf, "v.image_newline", TENSOR_F32, { c }) : d->separator;
     if (!err.empty()) return nullptr;
 
-    const size_t cache_bytes = (size_t) n_layer * dec_rows(d->n_ctx) * c * (kv_f16 ? 2 : 4);
-    d->kc = gpu_alloc(g, cache_bytes);
-    d->vc = gpu_alloc(g, cache_bytes);
+    d->dash = dash;
+    if (dash) d->n_ctx = std::min(d->n_ctx, dec_seq_start);
+    seq_alloc(d.get(), *d);
 
     if (dash) {
         uint64_t n_s = 0, n_f = 0, n_t = 0, n_p = 0;
@@ -499,15 +564,13 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
         d->prope.inv_tok.assign(it, it + n_t);
         d->prope.inv_page.assign(ip, ip + n_p);
         d->prope.page_mod = (int32_t) mod;
-        d->ikc = gpu_alloc(g, (size_t) n_layer * dec_rows(d->n_ctx) * DASH_DIM * 4);
-        d->kbar = gpu_alloc(g, (size_t) n_layer * (d->n_ctx / DASH_BLOCK + 1) * DASH_DIM * 4);
     }
 
     // Angles in double from the definition, pos * base^(-j / half), then cos and sin rounded once to f32: the
     // table is the float64 reference rounded to f32.
-    // With the routed attention the rows follow the page coordinates of the sequence, written as it goes.
+    // With the routed attention the rows follow the page coordinates, and each sequence has its own.
     const uint32_t half = (uint32_t) hd / 2;
-    std::vector<float> tab((size_t) (dash ? dec_rows(d->n_ctx) : n_seq) * half * 2);
+    std::vector<float> tab(dash ? 0 : (size_t) n_seq * half * 2);
     for (uint32_t pos = 0; pos < n_seq && !dash; pos++) {
         for (uint32_t j = 0; j < half; j++) {
             const double ang = pos * std::pow(ROPE_BASE, -(double) j / half);
@@ -515,8 +578,10 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
             tab[((size_t) pos * half + j) * 2 + 1] = (float) std::sin(ang);
         }
     }
-    d->rope = gpu_alloc(g, tab.size() * 4);
-    gpu_write(g, d->rope, tab.data(), tab.size() * 4);
+    if (!dash) {
+        d->rope = gpu_alloc(g, tab.size() * 4);
+        gpu_write(g, d->rope, tab.data(), tab.size() * 4);
+    }
 
     d->hn = gpu_alloc(g, c * 4);
     d->logits = gpu_alloc(g, (size_t) n_vocab * 4);
@@ -532,7 +597,9 @@ void dec_close(decoder * d) {
     if (!d) return;
     gpu * g = d->g;
     for (gbuf b : d->scratch) gpu_free(g, b);
-    for (gbuf b : { d->rope, d->kc, d->vc, d->hn, d->logits, d->id, d->slot1, d->ban, d->ikc, d->kbar, d->pages, d->seq_logits, d->seq_ids, d->seq_slots, d->seq_ban }) gpu_free(g, b);
+    for (gbuf b : { d->rope, d->hn, d->logits, d->id, d->slot1, d->ban, d->seq_logits, d->seq_ids, d->seq_slots, d->seq_ban }) gpu_free(g, b);
+    seq_free(g, *d);
+    gpu_free(g, d->pages);
     dec_ops_close(d->ops);
     delete d;
 }
@@ -542,7 +609,7 @@ uint32_t dec_n_vocab(const decoder * d) { return d->n_vocab; }
 uint32_t dec_n_layer(const decoder * d) { return d->n_layer; }
 uint32_t dec_n_max(const decoder * d) { return d->n_end; }
 
-void dec_reserve(decoder * d, uint32_t n) { reserve(d, std::min(n, d->n_ctx)); }
+void dec_reserve(decoder * d, uint32_t n) { reserve(d, std::min(n, d->dash ? d->n_seq : d->n_ctx)); }
 
 void dec_grow(decoder * d, uint32_t n_ctx) {
     n_ctx = std::min(n_ctx, d->n_seq);
@@ -563,7 +630,8 @@ bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles,
 
 bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err) {
     const size_t n = plan.slots.size();
-    if (n == 0 || n > d->n_ctx) { err = "the prompt has " + std::to_string(n) + " positions, the context holds " + std::to_string(d->n_ctx); return false; }
+    const uint32_t most = d->dash ? d->n_seq : d->n_ctx;
+    if (n == 0 || n > most) { err = "the prompt has " + std::to_string(n) + " positions, the context holds " + std::to_string(most); return false; }
     // one global view per separator: with several pages they follow each other in the buffer
     const int32_t n_views = std::max<int32_t>(1, (int32_t) std::count_if(plan.slots.begin(), plan.slots.end(), [](const prompt_slot & s) { return s.kind == SLOT_SEPARATOR; }));
     for (const prompt_slot & s : plan.slots) {
@@ -577,8 +645,8 @@ bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf
         }
     }
     reserve(d, (uint32_t) n);
-    begin(d, n_ref);
     if (d->dash && !coords(d, plan.ids.data(), (uint32_t) n, n_ref, err)) return false;
+    begin(d, n_ref);
     embed(d, plan, global, tiles, hidden(d, 0));
     forward(d, (uint32_t) n, 0);
     d->pending = -1;
@@ -598,9 +666,10 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
     const bool record = d->pending >= 0 && d->warm && !d->prof;
     if (d->pending >= 0) {
         if (d->n_pos == d->n_end) return -1;
+        seq_grow(d, *d);
         const uint32_t slot[2] = { SLOT_TOKEN, (uint32_t) d->pending };
         gpu_write(g, d->slot1, slot, sizeof slot);
-        if (d->dash) step_coords(d, d->pending, d->n_pos);
+        if (d->dash) step_coords(d, d, d->pending, 0);
         if (record) gpu_record_begin(g);
         embed_slots(d, d->slot1, {}, {}, hidden(d, 0), 1);
         forward(d, 1, d->n_pos);
@@ -615,18 +684,15 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
 
 dec_seq * dec_seq_open(decoder * d) {
     std::unique_ptr<dec_seq> s(new dec_seq);
-    const size_t bytes = (size_t) d->n_layer * dec_rows(d->n_ctx) * d->n_embd * (d->kv16 ? 2 : 4);
-    s->n_ctx = d->n_ctx;
-    s->kc = gpu_alloc(d->g, bytes);
-    s->vc = gpu_try_alloc(d->g, bytes);
-    if (!s->vc.id) { gpu_free(d->g, s->kc); throw gpu_error("not enough GPU memory for the cache of another sequence"); }
+    s->n_ctx = d->dash ? std::min(d->n_seq, dec_seq_start) : d->n_ctx;
+    seq_alloc(d, *s);
     return s.release();
 }
 
 void dec_seq_close(gpu * g, dec_seq * s) {
     if (!s) return;
-    gpu_free(g, s->kc);
-    gpu_free(g, s->vc);
+    seq_free(g, *s);
+    gpu_free(g, s->pages);
     delete s;
 }
 
@@ -659,18 +725,31 @@ void seqs_layer(decoder * d, uint32_t il, gbuf x, gbuf y, dec_seq * const * s, u
     const layer_w & w = d->layers[il];
     const uint32_t c = d->n_embd;
     op_dec_rmsnorm(d->ops, x, w.attn_norm, d->xn, n);
-    // k and v of the rows: in buffers of the feed-forward part, free here
+    // k and v of the rows, and the router's keys: in buffers of the feed-forward part, free here
     const gweight in[3] = { w.q, w.k, w.v };
     const gbuf out[3] = { d->q, d->down, d->sh };
     op_dec_linears(d->ops, d->xn, in, out, 3, n, c, c);
+    if (d->dash) {
+        const gweight rw[2] = { w.dq, w.dk };
+        const gbuf ro[2] = { d->iq, d->u };
+        op_dec_linears(d->ops, d->xn, rw, ro, 2, n, c, DASH_DIM);
+    }
     mark(d, DEC_T_QKV);
     dec_cache_at at[DEC_SEQS];
+    dec_dash_at da[DEC_SEQS];
     for (uint32_t i = 0; i < n; i++) {
         const size_t layer = (size_t) il * dec_rows(s[i]->n_ctx) * c * (d->kv16 ? 2 : 4);
+        if (d->dash) {
+            da[i] = { { s[i]->kc.id, s[i]->kc.offset + layer }, { s[i]->vc.id, s[i]->vc.offset + layer }, ikc(s[i], il, 0), kbar(s[i], il), s[i]->rows, s[i]->pages,
+                      s[i]->n_pos, (uint32_t) s[i]->of->lay.blk_min.size() };
+            continue;
+        }
         at[i] = { { s[i]->kc.id, s[i]->kc.offset + layer }, { s[i]->vc.id, s[i]->vc.offset + layer }, s[i]->n_pos, s[i]->n_ref,
                   d->win ? s[i]->n_ref + d->win : UINT32_MAX, std::max(s[i]->n_ctx - s[i]->n_ref, 1u) };
     }
-    op_dec_seqs_attn(d->ops, d->rope, d->q, d->down, d->sh, at, d->att, n, d->kv16);
+    if (d->dash) op_dec_dash_seqs(d->ops, d->q, d->down, d->sh, d->iq, d->u, w.dq_norm, w.dk_norm, w.dhead, d->qp, d->dsel, da,
+                                  { d->idx_scale[il], d->floor[il], d->inv_sigma }, d->att, n, d->dash_eps, d->kv16);
+    else op_dec_seqs_attn(d->ops, d->rope, d->q, d->down, d->sh, at, d->att, n, d->kv16);
     mark(d, DEC_T_ATTN);
     op_dec_linear(d->ops, d->att, w.o, d->x1, x, n, c, c);
     mark(d, DEC_T_ATTN_OUT);
@@ -700,6 +779,7 @@ void dec_seqs_next(decoder * d, dec_seq * const * s, uint32_t n, const dec_ban *
     }
     n = (uint32_t) in.size();
     if (n == 0) return;
+    for (dec_seq * q : in) seq_grow(d, *q);
     if (n == 1) {   // the step of one sequence, recorded as long as it is the same one
         const bool warm = d->warm && d->alone == in[0];
         const dec_seq before = *in[0];
@@ -732,25 +812,37 @@ void dec_seqs_next(decoder * d, dec_seq * const * s, uint32_t n, const dec_ban *
     std::vector<uint32_t> slots;
     for (const dec_seq * q : in) { slots.push_back(SLOT_TOKEN); slots.push_back((uint32_t) q->pending); }
     gpu_write(g, d->seq_slots, slots.data(), slots.size() * 4);
-    const bool record = n <= d->seq_warm && !d->prof;
-    if (record) gpu_record_begin(g);
-    op_dec_embed(d->ops, d->seq_slots, d->tok_embd, {}, {}, d->newline, d->separator, hidden(d, 0), n);
-    mark(d, DEC_T_EMBED);
-    for (uint32_t il = 0; il < d->n_layer; il++) seqs_layer(d, il, hidden(d, il), hidden(d, il + 1), in.data(), n);
-    op_dec_rmsnorm(d->ops, hidden(d, d->n_layer), d->out_norm, d->xn, n);
-    op_dec_linear(d->ops, d->xn, d->head, d->seq_logits, {}, n, d->n_embd, d->n_vocab);
-    mark(d, DEC_T_HEAD);
-    op_dec_seqs_argmax(d->ops, d->seq_logits, d->seq_ban, ban_end.data(), d->seq_ids, n, d->n_vocab);
-    mark(d, DEC_T_ARGMAX);
-    if (record) gpu_record_end(g);
+    // the cursors move with the step: one that throws is taken again
+    std::vector<std::pair<page_cursor, page_cursor>> before;
+    if (d->dash) for (uint32_t i = 0; i < n; i++) {
+        before.push_back({ in[i]->cur, in[i]->cur_before });
+        step_coords(d, in[i], in[i]->pending, i);
+    }
     std::vector<int32_t> got(n);
-    gpu_read(g, d->seq_ids, got.data(), n * 4);
+    try {
+        const bool record = n <= d->seq_warm && !d->prof;
+        if (record) gpu_record_begin(g);
+        op_dec_embed(d->ops, d->seq_slots, d->tok_embd, {}, {}, d->newline, d->separator, hidden(d, 0), n);
+        mark(d, DEC_T_EMBED);
+        for (uint32_t il = 0; il < d->n_layer; il++) seqs_layer(d, il, hidden(d, il), hidden(d, il + 1), in.data(), n);
+        op_dec_rmsnorm(d->ops, hidden(d, d->n_layer), d->out_norm, d->xn, n);
+        op_dec_linear(d->ops, d->xn, d->head, d->seq_logits, {}, n, d->n_embd, d->n_vocab);
+        mark(d, DEC_T_HEAD);
+        op_dec_seqs_argmax(d->ops, d->seq_logits, d->seq_ban, ban_end.data(), d->seq_ids, n, d->n_vocab);
+        mark(d, DEC_T_ARGMAX);
+        if (record) gpu_record_end(g);
+        gpu_read(g, d->seq_ids, got.data(), n * 4);
+        d->seq_warm = std::max(n, record ? d->seq_warm : 0);
+    } catch (...) {
+        for (size_t i = 0; i < before.size(); i++) { in[i]->cur = before[i].first; in[i]->cur_before = before[i].second; }
+        throw;
+    }
     for (uint32_t i = 0; i < n; i++) { in[i]->n_pos++; in[i]->pending = id[of[i]] = got[i]; }
     d->warm = false;
-    d->seq_warm = std::max(n, record ? d->seq_warm : 0);
 }
 
 void dec_replace(decoder * d, int32_t token) { d->pending = token; }
+void dec_seq_replace(dec_seq * s, int32_t token) { s->pending = token; }
 
 void dec_rewind(decoder * d, int32_t token) {
     d->n_pos--;
@@ -796,7 +888,7 @@ void dec_linear(decoder * d, uint32_t il, dec_weight w, gbuf x, gbuf y, uint32_t
     op_dec_linear(d->ops, x, w == DEC_ATTN_Q ? l.q : w == DEC_ATTN_K ? l.k : w == DEC_ATTN_V ? l.v : l.o, y, {}, n, d->n_embd, d->n_embd);
 }
 
-void dec_rope(decoder * d, gbuf x, uint32_t n) { op_dec_rope(d->ops, d->rope, x, {}, n, 0); }
+void dec_rope(decoder * d, gbuf x, uint32_t n) { op_dec_rope(d->ops, rotation(d), x, {}, n, 0); }
 
 void dec_attn_core(decoder * d, gbuf q, gbuf k, gbuf v, gbuf y, uint32_t n, uint32_t n_ref) {
     attn_core(d, q, k, v, y, n, 0, std::min(n_ref, n), UINT32_MAX, false);

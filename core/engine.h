@@ -80,8 +80,8 @@ using ocr_next = std::function<bool(ocr_job & job, bool idle)>;
 using ocr_done = std::function<void(uint64_t id, bool ok, ocr_result & r, const std::string & err)>;
 // After every token of a document, with its ids so far; false stops it, and it ends as failed, "stopped".
 using ocr_token = std::function<bool(uint64_t id, const std::vector<int32_t> & ids)>;
-// A document without room on the GPU waits until another ends, and fails only if it has none alone. Documents of
-// several pages and those of Unlimited-OCR-2 are read alone. places is at most engine_places_max().
+// A document without room on the GPU waits until another ends, and fails only if it has none alone. Unlimited-OCR's
+// documents of several pages are read alone. places is at most engine_places_max().
 void     engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const ocr_done & done, const ocr_token & token = nullptr);
 uint32_t engine_places_max();
 

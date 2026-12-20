@@ -1,6 +1,7 @@
 // Many documents over several places: each gets what it gets alone, whatever is read with it, which document fails and
 // wherever the memory ends.
 #include "backend.h"
+#include "dec.h"
 #include "engine.h"
 #include "image.h"
 #include "test.h"
@@ -88,14 +89,15 @@ int main(int argc, char ** argv) {
     };
     for (const auto & s : sets) {
         if (!only.empty() && only != s.name) continue;
+        const bool dash = std::string(s.name) == "unlimited2";
+        dec_seq_start = dash ? 64 : 4096;   // its caches grow again and again
         engine * e = engine_open(models + s.lm, models + s.mm, 0, err);
         CHECK(e != nullptr);
         if (!e) { fprintf(stderr, "%s\n", err.c_str()); continue; }
-        const bool dash = std::string(s.name) == "unlimited2";
         std::vector<doc> docs;
-        for (const image_u8 & i : im) docs.push_back({ { i }, dash ? 40 : 0 });
+        for (const image_u8 & i : im) docs.push_back({ { i }, dash ? 500 : 0 });
         docs.push_back({ { small }, 1 });
-        docs.push_back({ { small }, dash ? 40 : 0 });
+        docs.push_back({ { small }, 0 });
         docs.push_back({ {}, 0 });   // no page
         docs.push_back({ { im[2], im[1] }, 60 });   // several pages: an error but for the Unlimited-OCRs
         if (!whole) docs.clear();
@@ -103,8 +105,8 @@ int main(int argc, char ** argv) {
         size_t failed = 0;
         for (const doc & d : docs) failed += !d.err.empty();
         if (whole) CHECK_EQ(failed, (size_t) (s.docs ? 1 : 2));
-        for (uint32_t places : { 1u, 2u, 8u, 16u }) {
-            if (!whole || (places == 1 && !dash)) continue;
+        for (uint32_t places : { 2u, 8u, 16u }) {
+            if (!whole) continue;
             const tally t = many(e, docs, places, places);
             CHECK_EQ(t.right, docs.size());
         }
@@ -131,8 +133,8 @@ int main(int argc, char ** argv) {
             CHECK(std::count(ended.begin(), ended.end(), 1) == (long) docs.size());
         }
         // every allocation fails once; then all of them from some document on
-        if (std::string(s.name) == "v1" || std::string(s.name) == "unlimited") {
-            std::vector<doc> few = { { { small }, 12 }, { { im[1] }, 4 }, { { other }, 9 }, { { small }, 6 } };
+        if (std::string(s.name) == "v1" || std::string(s.name) == "unlimited" || dash) {
+            std::vector<doc> few = { { { small }, dash ? 40 : 12 }, { { im[1] }, 4 }, { { other }, dash ? 30 : 9 }, { { small }, 6 } };
             if (s.docs) few.push_back({ { small, other }, 5 });
             alone(e, few);
             // a new engine each time, whose buffers still have to grow

@@ -57,11 +57,10 @@ bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles,
 // the lower id. The token becomes the next position. -1 if the sequence is at its end or every token is banned.
 int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned);
 
-// ---- several sequences. The decoder computes on one, its own; a dec_seq holds another that waits. Not for a model
-// with routed attention. A dec_seq outlives its decoder: another one opened on the same files with the same n_ctx goes on
-// with it.
+// ---- several sequences. The decoder computes on one, its own; a dec_seq holds another that waits. A dec_seq outlives
+// its decoder: another one opened on the same files with the same n_ctx goes on with it.
 struct dec_seq;
-dec_seq * dec_seq_open(decoder * d);                // empty, its cache as large as the decoder's
+dec_seq * dec_seq_open(decoder * d);                // empty; its cache as large as the decoder's, but with routed attention it grows
 void      dec_seq_close(gpu * g, dec_seq * s);
 void      dec_seq_swap(decoder * d, dec_seq * s);   // the decoder's sequence and s change places
 
@@ -79,8 +78,10 @@ gbuf     dec_seqs_logits(decoder * d);   // [n][n_vocab] of that step if it had 
 // A prefill whose positions from n_ref on are generated ones, as teacher forcing computes them in one pass; the
 // plan must fit the cache. With n_ref >= n_ctx no position ever is one: the window is off for the sequence.
 bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err);
+extern uint32_t dec_seq_start;   // positions a cache with routed attention starts with, before it grows
 // The token the last dec_next chose becomes token: a guard forced it.
 void dec_replace(decoder * d, int32_t token);
+void dec_seq_replace(dec_seq * s, int32_t token);   // the same for a waiting sequence
 // Takes back the latest position, which held token: the next dec_next computes it again.
 void dec_rewind(decoder * d, int32_t token);
 

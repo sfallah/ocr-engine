@@ -142,6 +142,20 @@ void op_dec_dash_route(dec_ops * o, gbuf iq, gbuf kbar, gbuf pages, gbuf qpage, 
 // kv16: k and v are the f16 cache.
 void op_dec_dash_attn(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf sel, gbuf y, uint32_t n, uint32_t pos0, bool kv16);
 
+struct dec_dash_at {
+    gbuf     k, v, ik, kbar;     // the caches and summaries of the layer, from their row 0
+    gbuf     rows, pages;        // the rotation rows of the sequence's positions; pages of op_dec_dash_route
+    uint32_t pos, n_pages;
+};
+
+struct dec_dash_scale { float idx_scale, floor, inv_sigma; };
+
+// A step of several sequences with routed attention, row i the next position of sequence i: iq and ik as op_dec_dash_qk
+// leaves them, q and k rotated, k, v and ik stored in the caches, the summary of a block the position completes, the
+// selection and y[i] = the attention, each as the ops above give it. op_dec_seqs_reserve comes first.
+void op_dec_dash_seqs(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf iq, gbuf ik, gweight gq, gweight gk, gweight head, gbuf qpage, gbuf sel,
+                      const dec_dash_at * at, const dec_dash_scale & r, gbuf y, uint32_t n, float eps, bool kv16);
+
 // id[0] = the index of the largest of logits[n] that is not in ban (n_banned sorted ids), ties to the lower index;
 // 0xffffffff if all are banned
 void op_dec_argmax(dec_ops * o, gbuf logits, gbuf ban, uint32_t n_banned, gbuf id, uint32_t n);

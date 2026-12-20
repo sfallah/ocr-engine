@@ -270,12 +270,20 @@ struct writing {
     ocr_result           out;
     std::vector<int32_t> hist, banned;   // prompt and output
     ngram_guard          guard;
+    page_guard           pages;
+    bool                 routed = false;   // Unlimited-OCR-2: the release's chain over the generated ids, the text not stripped
+    int32_t              must = -1;        // the token the chain forces next
     int                  limit = 0;
     bool                 ended = false;
     double               t0 = 0;
 
     bool more() const { return (int) out.ids.size() < limit && !ended; }
-    void ban() { if (guard.n > 0) ngram_banned(guard, hist.data(), hist.size(), banned); }
+    void ban() {
+        if (routed) {
+            must = guard_chain(guard, pages, out.ids.data(), out.ids.size(), banned);
+            if (must >= 0) banned.clear();
+        } else if (guard.n > 0) ngram_banned(guard, hist.data(), hist.size(), banned);
+    }
     void add(const engine * e, int32_t id) {
         if (out.ids.empty()) out.first_token_ms = now_ms() - t0;
         out.ids.push_back(id);
@@ -285,7 +293,8 @@ struct writing {
     void finish(const engine * e) {
         out.decode_ms = now_ms() - t0;
         out.hit_limit = !ended;
-        out.text = py_strip(e->tok.decode(out.ids.data(), out.ids.size() - (ended ? 1 : 0)));
+        const std::string text = e->tok.decode(out.ids.data(), out.ids.size() - (ended ? 1 : 0));
+        out.text = routed ? text : std::string(py_strip(text));
     }
 };
 
@@ -347,8 +356,9 @@ static bool begin_page(engine * e, const image_u8 & img, const ocr_params & p, w
 
 static bool step(engine * e, writing & w, std::string & err) {
     w.ban();
-    const int32_t id = dec_next(e->dec, w.banned.data(), w.banned.size());
+    int32_t id = dec_next(e->dec, w.banned.data(), w.banned.size());
     if (id < 0) { err = "no token could be chosen"; return false; }
+    if (w.must >= 0) dec_replace(e->dec, id = w.must);
     w.add(e, id);
     if (e->token && !e->token(w.out.ids)) { err = "stopped"; return false; }
     return true;
@@ -442,12 +452,9 @@ static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const 
     return ok;
 }
 
-static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
-    if (!e->dash) {
-        if (pages.size() > 1 && e->window) return ocr_document(e, pages, p, out, err);
-        if (pages.size() != 1) { err = "the model reads one page at a time"; return false; }
-        return ocr_page(e, pages[0], p, out, err);
-    }
+// Unlimited-OCR-2, the pages of a document up to its first token
+static bool begin_routed(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, writing & w, std::string & err) {
+    ocr_result & out = w.out;
     out = ocr_result();
     if (pages.empty()) { err = "no page"; return false; }
     double t0 = now_ms();
@@ -507,37 +514,26 @@ static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
     }
     out.encode_ms = now_ms() - t0;
 
-    t0 = now_ms();
-    if (!start(e, plan, e->doc_global, tiles.empty() ? gbuf() : e->doc_tiles, err)) return false;
-    gpu_sync(e->g);
-    out.prefill_ms = now_ms() - t0;
+    ocr_params q = p;
+    if (n > 1 && p.guard_window_pages > 0) q.guard.window = p.guard_window_pages;
+    w.routed = true;
+    w.pages.expected_pages = p.page_guard ? (int) std::count(plan.ids.begin(), plan.ids.end(), e->page_id) : 0;
+    w.pages.max_page_tokens = p.max_page_tokens;
+    w.pages.page_id = e->page_id;
+    w.pages.eos_id = e->tok.eos();
+    return read_prompt(e, plan, e->doc_global, tiles.empty() ? gbuf() : e->doc_tiles, q, w, err);
+}
 
-    // the release's chain on the generated ids: the n-gram guard, the page guard, then the most likely token
-    t0 = now_ms();
-    ngram_guard ng_guard = p.guard;
-    if (n > 1 && p.guard_window_pages > 0) ng_guard.window = p.guard_window_pages;
-    page_guard pg;
-    pg.expected_pages = p.page_guard ? (int) std::count(plan.ids.begin(), plan.ids.end(), e->page_id) : 0;
-    pg.max_page_tokens = p.max_page_tokens;
-    pg.page_id = e->page_id;
-    pg.eos_id = e->tok.eos();
-    std::vector<int32_t> banned;
-    const int limit = std::min<int>(p.max_new_tokens, (int) dec_n_max(e->dec) - out.n_prompt);
-    bool ended = false;
-    while ((int) out.ids.size() < limit && !ended) {
-        const int32_t must = guard_chain(ng_guard, pg, out.ids.data(), out.ids.size(), banned);
-        int32_t id = dec_next(e->dec, must >= 0 ? nullptr : banned.data(), must >= 0 ? 0 : banned.size());
-        if (id < 0) { err = "no token could be chosen"; return false; }
-        if (must >= 0) dec_replace(e->dec, id = must);
-        if (out.ids.empty()) out.first_token_ms = now_ms() - t0;
-        out.ids.push_back(id);
-        ended = id == e->tok.eos();
-        if (e->token && !e->token(out.ids)) { err = "stopped"; return false; }
+static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
+    if (e->dash) {
+        writing w;
+        const bool ok = begin_routed(e, pages, p, w, err) && write_rest(e, w, err);
+        out = std::move(w.out);
+        return ok;
     }
-    out.decode_ms = now_ms() - t0;
-    out.hit_limit = !ended;
-    out.text = e->tok.decode(out.ids.data(), out.ids.size() - (ended ? 1 : 0));
-    return true;
+    if (pages.size() > 1 && e->window) return ocr_document(e, pages, p, out, err);
+    if (pages.size() != 1) { err = "the model reads one page at a time"; return false; }
+    return ocr_page(e, pages[0], p, out, err);
 }
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
@@ -617,7 +613,7 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
                 }
             }
             writing w;
-            if (!begin_page(e, job.pages[0], job.p, w, err)) { fail(job, err); return; }
+            if (!(e->dash ? begin_routed(e, job.pages, job.p, w, err) : begin_page(e, job.pages[0], job.p, w, err))) { fail(job, err); return; }
             if (token && w.out.ids.size() && !token(job.id, w.out.ids)) { fail(job, "stopped"); return; }
             if (!w.more()) {
                 w.finish(e);
@@ -652,7 +648,11 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
             rebuild();
             return;
         }
-        for (size_t i = 0; i < in.size(); i++) if (id[i] >= 0) in[i].w.add(e, id[i]);
+        for (size_t i = 0; i < in.size(); i++) {
+            if (id[i] < 0) continue;
+            if (in[i].w.must >= 0) dec_seq_replace(in[i].s, id[i] = in[i].w.must);
+            in[i].w.add(e, id[i]);
+        }
         for (size_t i = in.size(); i-- > 0;) {
             const bool stop = id[i] >= 0 && token && !token(in[i].job.id, in[i].w.out.ids);
             if (id[i] >= 0 && !stop && in[i].w.more()) continue;
@@ -677,7 +677,7 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
                 if (in.empty()) { close_idle(); return; }
                 break;
             }
-            if (joins && job.pages.size() == 1 && !e->dash) join(job);
+            if (joins && (e->dash || job.pages.size() == 1)) join(job);
             else if (in.empty()) alone(job);
             else wait(job);
         }

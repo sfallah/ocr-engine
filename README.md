@@ -64,8 +64,7 @@ build/ocr scans/ --out texts/ --lm deepseek-ocr-bf16.gguf --mmproj mmproj-deepse
 ```
 
 Up to 8 pages are decoded together (`--places`), and each gets the text it gets alone. A page without room in the GPU
-memory waits for another to end; one that fails is reported, and the others go on. Unlimited-OCR-2 reads one page after
-the other.
+memory waits for another to end; one that fails is reported, and the others go on.
 
 ### Server
 
@@ -90,15 +89,15 @@ print(r.choices[0].message.content)
 - Text in the message replaces the model's default prompt. The place of the image is filled in unless the text has `<image>`.
 - `max_tokens`, `stream`, `stream_options.include_usage` and the release servers' `images_config` are read. A temperature
   other than 0 or `n` other than 1 is an error, other fields are ignored.
-- Requests are read together like the pages of a folder, and each gets the text it gets alone. A document of several
-  pages, and any of Unlimited-OCR-2, waits until it can be read alone.
+- Requests are read together like the pages of a folder, and each gets the text it gets alone. With Unlimited-OCR, a
+  document of several pages waits until it can be read alone.
 - It can be reached from this machine only, unless `--host` says otherwise. There is no password and no TLS.
 
 | Option | |
 |---|---|
 | `--prompt text` | replace the default prompt |
 | `--mode base` | one 1024 view instead of tiles; also `gundam` (tiles) and `auto` (default: tiles for one page, one view a page for several); DeepSeek-OCR also `tiny` (512), `small` (640) and `large` (1280), one view each; Unlimited-OCR refuses tiles for several pages |
-| `--ctx n` | Unlimited-OCR: the cache's positions (default: it grows to the document, at most 32768); Unlimited-OCR-2: positions of the document, default 32768, at most 131072 |
+| `--ctx n` | Unlimited-OCR: the cache's positions (default: it grows to the document, at most 32768); Unlimited-OCR-2: positions of a document at most, default 32768, up to 131072 (the cache grows to what it needs) |
 | `--max-page-tokens n`, `--no-page-guard` | Unlimited-OCR-2: the page guard (as many `<PAGE>` as pages, 20000 tokens a page) |
 | `--guard n`, `--guard-window n` | repetition guard; `--guard 0` turns it off |
 | `--max-tokens n` | stop after n tokens |

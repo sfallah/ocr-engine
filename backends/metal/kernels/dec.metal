@@ -500,6 +500,9 @@ kernel void store_kv_f32(constant uint & unused [[buffer(0)]], device const floa
     VC[gid] = V[gid];
 }
 
+kernel void store_row(constant uint & unused [[buffer(0)]], device const float4 * X [[buffer(1)]], device float4 * Y [[buffer(2)]],
+                      uint gid [[thread_position_in_grid]]) { Y[gid] = X[gid]; }
+
 // Of a query of a tile, after attn_scores_mm: S[q][h][m] becomes the weight of key m, DEN[q][h] the weights in the
 // chains. One simdgroup per query and head, a lane a chain; it computes the score of its last key first.
 kernel void attn_soft(constant AttnArgs & a [[buffer(0)]], device const float4 * Q [[buffer(1)]], device const float4 * K [[buffer(2)]],

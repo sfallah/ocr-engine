@@ -87,6 +87,11 @@ void gpu_read(gpu * g, gbuf b, void * dst, size_t bytes) {
     CUDA_CHECK(cudaStreamSynchronize(g->stream));
 }
 
+void gpu_copy(gpu * g, gbuf from, gbuf to, size_t bytes) {
+    gpu_sync(g);
+    CUDA_CHECK(cudaMemcpyAsync(cuda_ptr<char>(g, to), cuda_ptr<char>(g, from), bytes, cudaMemcpyDeviceToDevice, g->stream));
+}
+
 void gpu_record_begin(gpu * g) {
     cuda_stream(g);   // the timing event stays outside the graph
     CUDA_CHECK(cudaStreamBeginCapture(g->stream, cudaStreamCaptureModeThreadLocal));
