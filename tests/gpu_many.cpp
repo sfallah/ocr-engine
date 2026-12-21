@@ -35,7 +35,7 @@ void alone(engine * e, std::vector<doc> & docs) {
     }
 }
 
-struct tally { size_t right = 0, wrong = 0, no_memory = 0, several = 0; };   // several: no_memory for a document of several pages
+struct tally { size_t right = 0, wrong = 0, no_memory = 0; };
 
 // the documents from the k-th on, then the first ones; fail is called before every document
 tally many(engine * e, const std::vector<doc> & docs, uint32_t places, size_t k, const std::function<void(size_t)> & before = nullptr) {
@@ -53,7 +53,7 @@ tally many(engine * e, const std::vector<doc> & docs, uint32_t places, size_t k,
         const doc & d = docs[id];
         seen[id]++;
         if (ok ? d.err.empty() && r.ids == d.ids && r.text == d.text : err == d.err) t.right++;
-        else if (!ok && err.find("memory") != std::string::npos) { t.no_memory++; t.several += d.pages.size() > 1; }
+        else if (!ok && err.find("memory") != std::string::npos) t.no_memory++;
         else { t.wrong++; printf("document %d: %s\n", (int) id, ok ? "another text" : err.c_str()); }
     });
     CHECK(std::count(seen.begin(), seen.end(), 1) == (long) docs.size());
@@ -136,6 +136,7 @@ int main(int argc, char ** argv) {
         if (std::string(s.name) == "v1" || std::string(s.name) == "unlimited" || dash) {
             std::vector<doc> few = { { { small }, dash ? 40 : 12 }, { { im[1] }, 4 }, { { other }, dash ? 30 : 9 }, { { small }, 6 } };
             if (s.docs) few.push_back({ { small, other }, 5 });
+            if (s.docs && !dash) few.push_back({ std::vector<image_u8>(16, small), 3 });   // larger than the cache as opened
             alone(e, few);
             // a new engine each time, whose buffers still have to grow
             const auto reopen = [&] {
@@ -150,9 +151,7 @@ int main(int argc, char ** argv) {
                 const tally t = many(e, few, 3, 0);
                 const bool hit = gpu_fail_in == 0;
                 gpu_fail_in = 0;
-                // one of several pages is read alone already, so a failure of its own allocations is its error
-                CHECK_EQ(t.right + t.several, few.size());
-                if (t.several) printf("%-10s allocation %d: the document of several pages fails\n", s.name, n);
+                CHECK_EQ(t.right, few.size());
                 if (!hit) { CHECK_EQ(t.right, few.size()); break; }
             }
             if (!e) continue;

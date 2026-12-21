@@ -23,6 +23,7 @@ struct page {
 };
 
 bool routed(const std::string & lm) { return lm.find("unlimited-ocr-2") != std::string::npos; }
+bool documents(const std::string & lm) { return lm.find("unlimited-ocr") != std::string::npos; }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -35,6 +36,8 @@ int32_t start(engine * e, const page & p) {
     std::vector<image_u8> all = { p.img };
     all.insert(all.end(), p.more.begin(), p.more.end());
     CHECK(engine_ocr_pages(e, all, q, r, err));
+    static size_t told = 0;
+    if (all.size() > 1 && told != all.size()) printf("a document of %zu pages: %d prompt positions\n", told = all.size(), r.n_prompt);
     return dec_next(engine_decoder(e), nullptr, 0);
 }
 
@@ -178,14 +181,17 @@ void model(const std::string & lm, const std::string & mm, const std::string & e
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return; }
     decoder * d = engine_decoder(e);
     gpu * g = engine_gpu(e);
-    std::vector<page> pages(routed(lm) ? 5 : 4);
+    std::vector<page> pages(documents(lm) ? 5 : 4);
     const char * files[] = { "webpage-tall.png", "test-multi-grid.jpg", "test-1-positive.png", "paper-tables.png", "uocr2-paper-p1.png" };
     for (size_t k = 0; k < pages.size(); k++) {
         page & p = pages[k];
         CHECK(image_load(eval + files[k], p.img, err));
-        if (k == 4) {
-            p.more.resize(1);
-            CHECK(image_load(eval + "uocr2-paper-p2.png", p.more[0], err));
+        // Unlimited-OCR: 16 pages, more than the cache as opened holds, so it gets the prompt and the window, and the
+        // window goes round its rows
+        const char * more[] = { "uocr2-paper-p1.png", "uocr2-paper-p2.png", "uocr2-paper-p3.png" };
+        for (size_t i = 1; k == 4 && i < (routed(lm) ? 2 : 16); i++) {
+            p.more.emplace_back();
+            CHECK(image_load(eval + more[i % 3], p.more.back(), err));
         }
         for (bool check : { false, true }) {
             std::vector<int32_t> ids = { start(e, p) };

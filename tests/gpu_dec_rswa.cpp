@@ -474,23 +474,24 @@ int main(int argc, char ** argv) {
         dec_close(d);
     }
 
-    // ---- 6. the end of the sequence. A cache one row short of the window ends it; on the ring of W rows it goes to
-    // the end of the context (the end token banned), the first positions against a prefill of them without a ring.
+    // ---- 6. the end of the sequence. A cache opened one row short of the window gets the prompt and the window at the
+    // prefill; on the ring of W rows it goes to the end of the context (the end token banned), the first positions
+    // against a prefill of them without a ring.
     {
         const page & p = pages[0];
         const size_t P = p.prompt.size(), G = p.gen.size(), n_line = 8192;
         decoder * d = open(P + W - 1, false);
         size_t same = 0;
         CHECK(dec_prefill(d, p.plan, p.global, p.tiles, err));
-        CHECK_EQ(dec_n_max(d), P + W - 1);
-        const size_t n_short = decode(d, p, SIZE_MAX, true, [&](size_t i, int32_t, const std::vector<int32_t> &) {
+        CHECK_EQ(dec_n_max(d), n_seq);
+        const size_t n_short = decode(d, p, 2 * W, true, [&](size_t i, int32_t, const std::vector<int32_t> &) {
             gpu_read(g, dec_logits(d), logits.data(), n_vocab * 4);
             same += fnv(logits.data(), n_vocab) == p.hash[i];
         }).size();
-        printf("%s on a cache of %zu positions, one short of the window: the sequence ends after %zu tokens, their logits those of the ring on %zu\n",
+        printf("%s on a cache opened with %zu positions, one short of the window: %zu tokens, their logits those of the ring on %zu\n",
                p.name.c_str(), P + W - 1, n_short, same);
-        CHECK_EQ(n_short, (size_t) W);
-        CHECK_EQ(same, (size_t) W);
+        CHECK_EQ(n_short, (size_t) 2 * W);
+        CHECK_EQ(same, (size_t) 2 * W);
         dec_close(d);
 
         d = open(P + W, false);
@@ -545,8 +546,6 @@ int main(int argc, char ** argv) {
         std::vector<float> part(head.ids.size() * c), full(P * c);
         CHECK(dec_prefill(d, head, global, {}, err));
         gpu_read(g, dec_hidden(d, n_layer - 1), part.data(), part.size() * 4);
-        CHECK(!dec_prefill(d, doc, global, {}, err));
-        dec_grow(d, (uint32_t) (P + W));
         CHECK(dec_prefill(d, doc, global, {}, err));
         CHECK_EQ(dec_n_max(d), n_seq);
         gpu_read(g, dec_hidden(d, n_layer - 1), full.data(), full.size() * 4);

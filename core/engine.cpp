@@ -30,10 +30,10 @@ struct engine {
     enc_clip  clip;
     enc_qwen  qwen;
     decoder * dec = nullptr;
-    uint32_t  n_ctx = 0, n_ctx_open = 0;      // of the decoder now, and as it was opened
+    uint32_t  n_ctx = 0;                      // of the decoder as opened; a document's cache is fitted to it
     bool      kv_f16 = false;
     bool      views = false;                  // the encoders are set up
-    bool      grows = false;                  // n_ctx follows the document, up to the model's context
+    bool      grows = false;                  // a document may be larger than n_ctx, up to the model's context
     prompt_plan plan;                         // of the last run, with its features
     gbuf      image, tiles;
     gbuf      feat;                           // the global views' features of the last run
@@ -82,7 +82,7 @@ static bool set_up_views(engine * e, bool all, std::string & err) {
 // the encoders and the decoder, at open and again after release()
 static bool set_up(engine * e, std::string & err) {
     if (!e->views && !set_up_views(e, false, err)) return false;
-    if (!e->dec) e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, e->n_ctx = e->n_ctx_open, false, err, e->kv_f16);
+    if (!e->dec) e->dec = dec_open(e->g, e->lm, e->lm_buf, e->mm, e->mm_buf, e->n_ctx, false, err, e->kv_f16);
     return e->dec != nullptr;
 }
 
@@ -161,7 +161,7 @@ engine * engine_open(const std::string & lm_path, const std::string & mmproj_pat
         const uint32_t n_prompt = (e->v2 ? 144 * e->max_tiles + 257 : 110 * e->max_tiles + 273) + max_text;
         e->grows = n_ctx == 0 && e->window;
         if (n_ctx == 0) n_ctx = (n_prompt + (e->window ? e->window : e->ctx_len) + 15) / 16 * 16;
-        e->n_ctx_open = n_ctx;
+        e->n_ctx = n_ctx;
         e->kv_f16 = kv_f16 < 0 ? !e->dash : kv_f16 != 0;
     }
     ok = ok && (e->g = gpu_open(err)) != nullptr;
@@ -255,10 +255,6 @@ static bool replay(engine * e, const std::vector<int32_t> & ids, std::string & e
     for (int32_t id : ids) {
         plan.ids.push_back(id);
         plan.slots.push_back({ SLOT_TOKEN, id });
-    }
-    if (e->window && plan.ids.size() > e->n_ctx) {
-        e->n_ctx = (uint32_t) std::min<size_t>(dec_rows(plan.ids.size()), e->ctx_len);
-        dec_grow(e->dec, e->n_ctx);
     }
     return dec_prefill_forced(e->dec, plan, e->image, e->tiles, n_prompt, err);
 }
@@ -401,8 +397,9 @@ static void grow(gpu * g, gbuf & buf, size_t & cap, size_t bytes) {
 }
 
 // Unlimited-OCR, the pages of a document as the release's infer_multi() reads them: a 1024 view a page, each through
-// the towers on its own, all at the one <image> of the prompt
-static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
+// the towers on its own, all at the one <image> of the prompt; up to its first token
+static bool begin_document(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, writing & w, std::string & err) {
+    ocr_result & out = w.out;
     out = ocr_result();
     if (p.pages == PAGES_TILES) { err = "the pages of a document get one view each, tiles are for a single page"; return false; }
     double t0 = now_ms();
@@ -412,11 +409,7 @@ static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const 
     out.n_prompt = (int) plan.ids.size();
     // the cache holds the prompt and the window
     const size_t rows = plan.ids.size() + e->window;
-    if (rows > e->n_ctx && e->grows && rows <= e->ctx_len) {
-        e->n_ctx = (uint32_t) std::min<size_t>(dec_rows(rows), e->ctx_len);
-        dec_grow(e->dec, e->n_ctx);
-    }
-    if (rows > e->n_ctx) {
+    if (rows > (e->grows ? e->ctx_len : e->n_ctx)) {
         err = "the document has " + std::to_string(plan.ids.size()) + " prompt positions and needs " + std::to_string(rows) + ", the context holds " +
               std::to_string(e->grows ? e->ctx_len : e->n_ctx);
         return false;
@@ -445,11 +438,7 @@ static bool ocr_document(engine * e, const std::vector<image_u8> & pages, const 
 
     ocr_params q = p;
     if (p.guard_window_pages > 0) q.guard.window = p.guard_window_pages;
-    writing w;
-    w.out = std::move(out);
-    const bool ok = read_prompt(e, plan, e->doc_global, {}, q, w, err) && write_rest(e, w, err);
-    out = std::move(w.out);
-    return ok;
+    return read_prompt(e, plan, e->doc_global, {}, q, w, err);
 }
 
 // Unlimited-OCR-2, the pages of a document up to its first token
@@ -524,16 +513,21 @@ static bool begin_routed(engine * e, const std::vector<image_u8> & pages, const 
     return read_prompt(e, plan, e->doc_global, tiles.empty() ? gbuf() : e->doc_tiles, q, w, err);
 }
 
+// a document up to its first token
+static bool begin(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, writing & w, std::string & err) {
+    if (e->dash) return begin_routed(e, pages, p, w, err);
+    if (pages.size() > 1 && e->window) return begin_document(e, pages, p, w, err);
+    if (pages.size() == 1) return begin_page(e, pages[0], p, w, err);
+    w.out = ocr_result();
+    err = "the model reads one page at a time";
+    return false;
+}
+
 static bool ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr_params & p, ocr_result & out, std::string & err) {
-    if (e->dash) {
-        writing w;
-        const bool ok = begin_routed(e, pages, p, w, err) && write_rest(e, w, err);
-        out = std::move(w.out);
-        return ok;
-    }
-    if (pages.size() > 1 && e->window) return ocr_document(e, pages, p, out, err);
-    if (pages.size() != 1) { err = "the model reads one page at a time"; return false; }
-    return ocr_page(e, pages[0], p, out, err);
+    writing w;
+    const bool ok = begin(e, pages, p, w, err) && write_rest(e, w, err);
+    out = std::move(w.out);
+    return ok;
 }
 
 bool engine_ocr(engine * e, const image_u8 & img, const ocr_params & p, ocr_result & out, std::string & err) {
@@ -588,8 +582,6 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
             drop_last();
         }
     };
-    // a document of several pages may have left a larger cache
-    const auto cache_as_opened = [&] { if (e->dec && e->n_ctx != e->n_ctx_open) release(e); };
     const auto alone = [&](const ocr_job & job) {
         close_idle();
         ocr_result r;
@@ -597,7 +589,6 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
         if (token) e->token = [&](const std::vector<int32_t> & ids) { return token(job.id, ids); };
         const bool ok = engine_ocr_pages(e, job.pages, job.p, r, err);
         e->token = nullptr;
-        cache_as_opened();
         done(job.id, ok, r, err);
     };
     const auto join = [&](ocr_job & job) {
@@ -613,7 +604,7 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
                 }
             }
             writing w;
-            if (!(e->dash ? begin_routed(e, job.pages, job.p, w, err) : begin_page(e, job.pages[0], job.p, w, err))) { fail(job, err); return; }
+            if (!begin(e, job.pages, job.p, w, err)) { fail(job, err); return; }
             if (token && w.out.ids.size() && !token(job.id, w.out.ids)) { fail(job, "stopped"); return; }
             if (!w.more()) {
                 w.finish(e);
@@ -666,7 +657,6 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
         }
     };
 
-    cache_as_opened();
     for (;;) {
         while (in.size() < places && !full) {
             ocr_job job;
@@ -677,7 +667,7 @@ void engine_ocr_many(engine * e, uint32_t places, const ocr_next & next, const o
                 if (in.empty()) { close_idle(); return; }
                 break;
             }
-            if (joins && (e->dash || job.pages.size() == 1)) join(job);
+            if (joins) join(job);
             else if (in.empty()) alone(job);
             else wait(job);
         }

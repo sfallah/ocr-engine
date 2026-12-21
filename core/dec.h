@@ -45,12 +45,10 @@ uint32_t dec_n_vocab(const decoder * d);
 uint32_t dec_n_layer(const decoder * d);
 uint32_t dec_n_max(const decoder * d);     // positions the sequence that a prefill started can grow to
 void     dec_reserve(decoder * d, uint32_t n);   // scratch for a prefill of n positions, which makes it itself otherwise
-// The cache holds n_ctx positions from here on, if that is more than it does, and the sequence is gone. Only a model
-// with a window grows: its position table covers the whole context.
-void     dec_grow(decoder * d, uint32_t n_ctx);
 
 // Starts the sequence with the positions of the plan. global is [n_global^2][n_embd], the features of the global
-// view; tiles is [tiles * n_local^2][n_embd], or none for a plan without tiles.
+// view; tiles is [tiles * n_local^2][n_embd], or none for a plan without tiles. With a window or routed attention the
+// cache is made to fit the sequence first.
 bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, std::string & err);
 
 // The most likely token after the sequence that is not in banned (sorted, as ngram_banned leaves it), ties to
@@ -58,9 +56,9 @@ bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles,
 int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned);
 
 // ---- several sequences. The decoder computes on one, its own; a dec_seq holds another that waits. A dec_seq outlives
-// its decoder: another one opened on the same files with the same n_ctx goes on with it.
+// its decoder: another one opened on the same files goes on with it.
 struct dec_seq;
-dec_seq * dec_seq_open(decoder * d);                // empty; its cache as large as the decoder's, but with routed attention it grows
+dec_seq * dec_seq_open(decoder * d);                // empty, its cache as the decoder's was opened
 void      dec_seq_close(gpu * g, dec_seq * s);
 void      dec_seq_swap(decoder * d, dec_seq * s);   // the decoder's sequence and s change places
 
@@ -75,8 +73,8 @@ gbuf     dec_seqs_logits(decoder * d);   // [n][n_vocab] of that step if it had 
 
 // ---- for tests
 
-// A prefill whose positions from n_ref on are generated ones, as teacher forcing computes them in one pass; the
-// plan must fit the cache. With n_ref >= n_ctx no position ever is one: the window is off for the sequence.
+// A prefill whose positions from n_ref on are generated ones, as teacher forcing computes them in one pass; without a
+// window or routed attention the plan must fit the cache. With n_ref >= n_ctx no position ever is one: the window is off for the sequence.
 bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err);
 extern uint32_t dec_seq_start;   // positions a cache with routed attention starts with, before it grows
 // The token the last dec_next chose becomes token: a guard forced it.

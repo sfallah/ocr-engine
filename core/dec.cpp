@@ -55,6 +55,7 @@ struct decoder : dec_seq {       // the sequence it computes on
     dec_ops * ops = nullptr;
     uint32_t  n_layer = 0, n_embd = 0, n_head = 0, n_vocab = 0, n_expert = 0, n_used = 0, n_ff_exp = 0;
     uint32_t  win = 0, n_seq = 0;   // sliding window, 0 for none; the longest sequence: n_ctx as opened, with a window the model's context
+    uint32_t  n_open = 0;           // n_ctx as opened
     float     eps = 0;
     bool      keep = false, keep_picks = false;
     bool      kv16 = false;   // f16 cache
@@ -342,12 +343,16 @@ void seq_alloc(const decoder * d, dec_seq & s) {
     }
 }
 
-// With routed attention the longest sequence takes 4 GB: a cache has dec_seq_start positions and grows.
+// With routed attention the longest sequence takes 4 GB: a cache has dec_seq_start positions and grows. With a window
+// it has n_ctx as opened, or the prompt and the window.
 
-// room for a prompt of n positions and some after it, the contents dropped; a much larger cache is given back
-void seq_fit(decoder * d, uint32_t n) {
-    const uint32_t want = std::min(d->n_seq, (uint32_t) dec_rows(std::max(dec_seq_start, n + dec_seq_start / 4)));
-    if (d->n_ctx >= std::min(n + 1, d->n_seq) && d->n_ctx <= 2 * want) return;
+// room for a prefill of n positions, the first n_ref of them the prompt, and what comes after it, the contents dropped;
+// a much larger cache is given back
+void seq_fit(decoder * d, uint32_t n, uint32_t n_ref) {
+    if (!d->dash && !d->win) return;
+    const uint32_t need = std::min(d->n_seq, d->dash ? n + 1 : std::max(n, std::min(n_ref, n) + d->win));
+    const uint32_t want = std::min(d->n_seq, (uint32_t) dec_rows(d->dash ? std::max(dec_seq_start, n + dec_seq_start / 4) : std::max(d->n_open, need)));
+    if (d->n_ctx >= need && d->n_ctx <= 2 * want) return;
     seq_free(d->g, *d);
     d->n_ctx = want;
     seq_alloc(d, *d);
@@ -375,7 +380,6 @@ void seq_grow(const decoder * d, dec_seq & s) {
 // the page coordinates of ids: rotation rows and query pages of every position, page ranges of the prompt's blocks
 bool coords(decoder * d, const int32_t * ids, uint32_t n, uint32_t n_ref, std::string & err) {
     n_ref = std::min(n_ref, n);
-    seq_fit(d, n);
     std::vector<uint8_t> img(n_ref);
     const auto now = std::make_shared<dec_pages>();
     for (uint32_t i = 0; i < n_ref; i++) img[i] = ids[i] == d->image_id;
@@ -540,6 +544,7 @@ decoder * dec_open(gpu * g, const gguf_file & lm, gbuf lm_buf, const gguf_file &
 
     d->dash = dash;
     if (dash) d->n_ctx = std::min(d->n_ctx, dec_seq_start);
+    d->n_open = d->n_ctx;
     seq_alloc(d.get(), *d);
 
     if (dash) {
@@ -609,20 +614,7 @@ uint32_t dec_n_vocab(const decoder * d) { return d->n_vocab; }
 uint32_t dec_n_layer(const decoder * d) { return d->n_layer; }
 uint32_t dec_n_max(const decoder * d) { return d->n_end; }
 
-void dec_reserve(decoder * d, uint32_t n) { reserve(d, std::min(n, d->dash ? d->n_seq : d->n_ctx)); }
-
-void dec_grow(decoder * d, uint32_t n_ctx) {
-    n_ctx = std::min(n_ctx, d->n_seq);
-    if (n_ctx <= d->n_ctx) return;
-    gpu_free(d->g, d->kc);
-    gpu_free(d->g, d->vc);
-    d->n_ctx = n_ctx;
-    const size_t cache_bytes = (size_t) d->n_layer * dec_rows(n_ctx) * d->n_embd * (d->kv16 ? 2 : 4);
-    d->kc = gpu_alloc(d->g, cache_bytes);
-    d->vc = gpu_alloc(d->g, cache_bytes);
-    d->n_pos = d->n_ref = d->n_end = 0;
-    d->pending = -1;
-}
+void dec_reserve(decoder * d, uint32_t n) { reserve(d, std::min(n, d->dash || d->win ? d->n_seq : d->n_ctx)); }
 
 bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, std::string & err) {
     return dec_prefill_forced(d, plan, global, tiles, (uint32_t) plan.slots.size(), err);
@@ -630,7 +622,7 @@ bool dec_prefill(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles,
 
 bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf tiles, uint32_t n_ref, std::string & err) {
     const size_t n = plan.slots.size();
-    const uint32_t most = d->dash ? d->n_seq : d->n_ctx;
+    const uint32_t most = d->dash || d->win ? d->n_seq : d->n_ctx;
     if (n == 0 || n > most) { err = "the prompt has " + std::to_string(n) + " positions, the context holds " + std::to_string(most); return false; }
     // one global view per separator: with several pages they follow each other in the buffer
     const int32_t n_views = std::max<int32_t>(1, (int32_t) std::count_if(plan.slots.begin(), plan.slots.end(), [](const prompt_slot & s) { return s.kind == SLOT_SEPARATOR; }));
@@ -645,6 +637,9 @@ bool dec_prefill_forced(decoder * d, const prompt_plan & plan, gbuf global, gbuf
         }
     }
     reserve(d, (uint32_t) n);
+    d->n_pos = 0;
+    d->pending = -1;
+    seq_fit(d, (uint32_t) n, n_ref);
     if (d->dash && !coords(d, plan.ids.data(), (uint32_t) n, n_ref, err)) return false;
     begin(d, n_ref);
     embed(d, plan, global, tiles, hidden(d, 0));
@@ -684,7 +679,7 @@ int32_t dec_next(decoder * d, const int32_t * banned, size_t n_banned) {
 
 dec_seq * dec_seq_open(decoder * d) {
     std::unique_ptr<dec_seq> s(new dec_seq);
-    s->n_ctx = d->dash ? std::min(d->n_seq, dec_seq_start) : d->n_ctx;
+    s->n_ctx = d->n_open;
     seq_alloc(d, *s);
     return s.release();
 }
