@@ -232,6 +232,7 @@ void engine_close(engine * e) {
 }
 
 bool engine_orient(const engine * e) { return !e->dash; }
+bool engine_documents(const engine * e) { return e->dash || e->window; }
 
 std::vector<float> engine_features(engine * e, size_t rows) {
     if (!e->feat.id) return {};

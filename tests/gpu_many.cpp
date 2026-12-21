@@ -35,7 +35,7 @@ void alone(engine * e, std::vector<doc> & docs) {
     }
 }
 
-struct tally { size_t right = 0, wrong = 0, no_memory = 0; };
+struct tally { size_t right = 0, wrong = 0, no_memory = 0, faults = 0; };
 
 // the documents from the k-th on, then the first ones; fail is called before every document
 tally many(engine * e, const std::vector<doc> & docs, uint32_t places, size_t k, const std::function<void(size_t)> & before = nullptr) {
@@ -54,6 +54,7 @@ tally many(engine * e, const std::vector<doc> & docs, uint32_t places, size_t k,
         seen[id]++;
         if (ok ? d.err.empty() && r.ids == d.ids && r.text == d.text : err == d.err) t.right++;
         else if (!ok && err.find("memory") != std::string::npos) t.no_memory++;
+        else if (!ok && (!err.compare(0, 6, "Metal ") || !err.compare(0, 5, "CUDA "))) t.faults++;
         else { t.wrong++; printf("document %d: %s\n", (int) id, ok ? "another text" : err.c_str()); }
     });
     CHECK(std::count(seen.begin(), seen.end(), 1) == (long) docs.size());
@@ -160,6 +161,24 @@ int main(int argc, char ** argv) {
                 const tally t = many(e, few, 3, 0, [&](size_t i) { if (i == from) gpu_fail_in = INT_MIN; });
                 gpu_fail_in = 0;
                 CHECK_EQ(t.wrong, (size_t) 0);
+                const tally again = many(e, few, 3, 0);
+                CHECK_EQ(again.right, few.size());
+            }
+            // every GPU job fails once in turn; then all of them from some document on
+            int faults = 0;
+            for (int n = 1; e; n++, faults++) {
+                gpu_fault_in = n;
+                const tally t = many(e, few, 3, 0);
+                const bool hit = gpu_fault_in == 0;
+                gpu_fault_in = 0;
+                CHECK_EQ(t.right, few.size());
+                if (!hit) break;
+            }
+            printf("%-10s %d GPU jobs failed in turn\n", s.name, faults);
+            for (size_t from = 0; e && from < few.size(); from++) {
+                const tally t = many(e, few, 3, 0, [&](size_t i) { if (i == from) gpu_fault_in = INT_MIN; });
+                gpu_fault_in = 0;
+                CHECK(t.wrong == 0 && t.faults >= few.size() - from && t.right + t.faults == few.size());
                 const tally again = many(e, few, 3, 0);
                 CHECK_EQ(again.right, few.size());
             }

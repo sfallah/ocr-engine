@@ -1,5 +1,6 @@
 #include "metal_ctx.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <mach/vm_page_size.h>
 
@@ -40,6 +41,11 @@ static gbuf add_buffer(gpu * g, id<MTLBuffer> b) {
 }
 
 int gpu_fail_in = 0;
+std::atomic<int> gpu_fault_in{0};
+bool gpu_fault_fatal = false;
+static std::function<void(const std::string &)> on_fatal;
+
+void gpu_on_fatal(std::function<void(const std::string &)> f) { on_fatal = std::move(f); }
 
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
     if (gpu_fail_in < 0 ? gpu_fail_in++ : gpu_fail_in && --gpu_fail_in == 0) return {};
@@ -87,6 +93,13 @@ void gpu_sync(gpu * g) { @autoreleasepool {
     g->enc = nil;
     g->cb = nil;
     if (cb.status == MTLCommandBufferStatusError) throw gpu_error(std::string("Metal command buffer failed: ") + cb.error.localizedDescription.UTF8String);
+    if (gpu_test_fault()) {
+        const std::string why = "Metal command buffer failed: a fault for a test";
+        if (!gpu_fault_fatal) throw gpu_error(why);
+        fprintf(stderr, "%s; the GPU cannot go on\n", why.c_str());
+        if (on_fatal) on_fatal(why);
+        abort();
+    }
     g->last_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
 } }
 

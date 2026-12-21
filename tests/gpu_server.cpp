@@ -28,7 +28,7 @@ std::string base64(const std::string & s) {
     return o;
 }
 
-struct doc { json content; std::string text; size_t n_ids = 0; };
+struct doc { json content; std::string text; size_t n_ids = 0, bytes = 0; };
 
 json body(const doc & d, bool stream) {
     return { { "messages", json::array({ { { "role", "user" }, { "content", d.content } } }) }, { "temperature", 0 }, { "top_p", 1 }, { "stream", stream } };
@@ -150,6 +150,7 @@ int main(int argc, char ** argv) {
                 d.content.push_back(image_part(eval + file));
                 pages.emplace_back();
                 CHECK(image_load(eval + file, pages.back(), err, engine_orient(e)));
+                d.bytes += pages.back().px.size();
             }
             ocr_result r;
             CHECK(engine_ocr_pages(e, pages, engine_defaults(e), r, err));
@@ -244,8 +245,30 @@ int main(int argc, char ** argv) {
             b["max_tokens"] = 5;
             const reply r = ask(port, b);
             CHECK(r.status == 200 && r.finish == "length" && docs[0].text.compare(0, r.text.size(), r.text) == 0);
+            // a page more than the model takes, and too long a text
+            json more = body(docs[0], false);
+            json & c = more["messages"][0]["content"];
+            while (c.size() <= (engine_documents(e) ? o.max_pages : 1)) c.push_back(c[0]);
+            CHECK_EQ(ask(port, more).status, 400);
+            b["messages"][0]["content"].push_back({ { "type", "text" }, { "text", std::string(o.max_text, 'a') } });
+            CHECK_EQ(ask(port, b).status, 400);
         });
         if (first) {
+            // the decoded pages a request holds, alone and with others
+            o.max_images = docs[0].bytes - 1;
+            with_server(e, o, [&](int port, std::atomic<bool> &) { CHECK_EQ(ask(port, body(docs[0], false)).status, 400); });
+            o.max_images = docs[0].bytes;
+            with_server(e, o, [&](int port, std::atomic<bool> &) {
+                std::atomic<size_t> seen{0};
+                reply a;
+                std::thread t([&] { a = ask(port, body(docs[0], true), SIZE_MAX, 600000, &seen); });
+                while (!seen) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                CHECK_EQ(ask(port, body(docs[0], false)).status, 503);
+                t.join();
+                while (open_requests(port) > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                CHECK(a.text == docs[0].text && ask(port, body(docs[0], false)).text == docs[0].text);
+            });
+            o = server_options();
             o.places = 1;
             o.queue = 1;
             with_server(e, o, [&](int port, std::atomic<bool> &) {

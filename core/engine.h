@@ -90,6 +90,8 @@ bool        engine_strips(const engine * e);
 
 // whether the model's release turns an image by its EXIF orientation (image_load's orient); Unlimited-OCR-2 does not
 bool engine_orient(const engine * e);
+// reads documents of several pages, not only single pages
+bool engine_documents(const engine * e);
 
 // ---- for tests
 // [rows][n_embd], the features of the global views the decoder got in the last run; empty before a run and for

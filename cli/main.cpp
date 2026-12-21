@@ -22,6 +22,7 @@
 #include "server.h"
 
 #include <algorithm>
+#include <cctype>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -116,7 +117,8 @@ int main(int argc, char ** argv) {
         return 2;
     }
     if (out_dir.empty()) {
-        for (const std::string & p : images) if (fs::is_directory(p)) { fprintf(stderr, "%s is a folder: say with --out where the texts go\n", p.c_str()); return 2; }
+        std::error_code ec;
+        for (const std::string & p : images) if (fs::is_directory(p, ec)) { fprintf(stderr, "%s is a folder: say with --out where the texts go\n", p.c_str()); return 2; }
         if (places && !http) { fprintf(stderr, "--places needs --out\n"); return 2; }
     } else {
         std::vector<std::string> all;
@@ -127,10 +129,12 @@ int main(int argc, char ** argv) {
         images = all;
         for (const std::string & p : images) {
             const std::string name = fs::path(p).filename().string();
-            if (!names.insert(name).second) { fprintf(stderr, "two images are named %s, and their texts would be one file\n", name.c_str()); return 2; }
+            std::string folded = name;   // the Mac's file system takes Page.png and page.png for one name
+            for (char & c : folded) c = (char) std::tolower((unsigned char) c);
+            if (!names.insert(folded).second) { fprintf(stderr, "two images are named %s, and their texts would be one file\n", name.c_str()); return 2; }
         }
         fs::create_directories(out_dir, ec);
-        if (!fs::is_directory(out_dir)) { fprintf(stderr, "cannot make the folder %s\n", out_dir.c_str()); return 1; }
+        if (!fs::is_directory(out_dir, ec)) { fprintf(stderr, "cannot make the folder %s\n", out_dir.c_str()); return 1; }
     }
     engine * e = engine_open(lm, mmproj, (uint32_t) ctx, err, kv_f16);
     if (!e) { fprintf(stderr, "%s\n", err.c_str()); return 1; }

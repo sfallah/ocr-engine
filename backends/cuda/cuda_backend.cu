@@ -49,6 +49,31 @@ static gbuf add_buffer(gpu * g, char * p) {
 }
 
 int gpu_fail_in = 0;
+std::atomic<int> gpu_fault_in{0};
+bool gpu_fault_fatal = false;
+static std::function<void(const std::string &)> on_fatal;
+static thread_local gpu * capturing = nullptr;
+
+void gpu_on_fatal(std::function<void(const std::string &)> f) { on_fatal = std::move(f); }
+
+void cuda_failed(cudaError_t e, const char * file, int line, const char * call, bool dead) {
+    const std::string why = std::string("CUDA error: ") + cudaGetErrorString(e) + " in " + call + " at " + file + ":" + std::to_string(line);
+    cudaGetLastError();
+    // a recording the error broke off ends, and nothing recorded before is replayed
+    if (gpu * g = capturing) {
+        capturing = nullptr;
+        g->recording = false;
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamEndCapture(g->stream, &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
+        if (g->replay) cudaGraphExecDestroy(g->replay);
+        g->replay = nullptr;
+        cudaGetLastError();
+    }
+    if (!dead && cudaDeviceSynchronize() == cudaSuccess) throw gpu_error(why);
+    fprintf(stderr, "%s; the GPU cannot go on\n", why.c_str());
+    if (on_fatal) on_fatal(why);
+    abort();
+}
 
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
     if (gpu_fail_in < 0 ? gpu_fail_in++ : gpu_fail_in && --gpu_fail_in == 0) return {};
@@ -89,19 +114,21 @@ void gpu_read(gpu * g, gbuf b, void * dst, size_t bytes) {
 
 void gpu_copy(gpu * g, gbuf from, gbuf to, size_t bytes) {
     gpu_sync(g);
-    CUDA_CHECK(cudaMemcpyAsync(cuda_ptr<char>(g, to), cuda_ptr<char>(g, from), bytes, cudaMemcpyDeviceToDevice, g->stream));
+    CUDA_CHECK(cudaMemcpyAsync(cuda_ptr<char>(g, to), cuda_ptr<char>(g, from), bytes, cudaMemcpyDeviceToDevice, cuda_stream(g)));
 }
 
 void gpu_record_begin(gpu * g) {
     cuda_stream(g);   // the timing event stays outside the graph
     CUDA_CHECK(cudaStreamBeginCapture(g->stream, cudaStreamCaptureModeThreadLocal));
     g->recording = true;
+    capturing = g;
 }
 
 void gpu_record_end(gpu * g) {
     cudaGraph_t graph;
     CUDA_CHECK(cudaStreamEndCapture(g->stream, &graph));
     g->recording = false;
+    capturing = nullptr;
     cudaGraphExecUpdateResultInfo info;
     if (g->replay && cudaGraphExecUpdate(g->replay, graph, &info) != cudaSuccess) {
         cudaGetLastError();
@@ -122,6 +149,7 @@ void gpu_sync(gpu * g) {
     CUDA_CHECK(cudaEventElapsedTime(&ms, g->t0, g->t1));
     g->last_ms = ms;
     g->pending = false;
+    if (gpu_test_fault()) cuda_failed(cudaErrorLaunchFailure, __FILE__, __LINE__, "a fault for a test", gpu_fault_fatal);
 }
 
 double gpu_last_ms(const gpu * g) { return g->last_ms; }

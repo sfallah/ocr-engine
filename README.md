@@ -86,6 +86,8 @@ print(r.choices[0].message.content)
 ```
 
 - One user message. Its images are the pages of one document, as `data:` URLs; the server opens no addresses and no paths.
+- A request has one page for the DeepSeek models and at most 32 for the others, a body of 100 MiB and a text of 64 KiB at
+  most. Decoded pages of all requests take 8 GiB at most; past that a request gets a 503.
 - Text in the message replaces the model's default prompt. The place of the image is filled in unless the text has `<image>`.
 - `max_tokens`, `stream`, `stream_options.include_usage` and the release servers' `images_config` are read. A temperature
   other than 0 or `n` other than 1 is an error, other fields are ignored.

@@ -19,6 +19,9 @@ struct server_options {
     uint32_t    places = 8;         // documents read together
     size_t      queue = 32;         // documents that wait for a place; more are refused with 503
     size_t      max_body = 100u << 20;
+    size_t      max_pages = 32;     // of a request, for a model that reads documents
+    size_t      max_images = 8ull << 30;   // bytes of decoded pages that the requests hold at once
+    size_t      max_text = 1u << 16;
     bool        plain = false;      // without the grounding markup
     std::string model = "ocr";      // its name in the answers
 };

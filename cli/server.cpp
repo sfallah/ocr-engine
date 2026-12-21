@@ -1,5 +1,6 @@
 #include "server.h"
 
+#include "backend.h"
 #include "image.h"
 #include "plan.h"
 #include "post.h"
@@ -27,6 +28,7 @@ const auto tick = std::chrono::milliseconds(100);   // how often a wait looks fo
 struct request {
     ocr_job                 job;
     size_t                  n_pages = 0;
+    size_t                  bytes = 0;     // of its decoded pages
     bool                    stream = false, usage = false;
     std::mutex              m;
     std::condition_variable cv;
@@ -109,6 +111,7 @@ struct server {
     std::condition_variable cv;
     std::deque<request_ptr> waiting;
     size_t                  open = 0;        // requests with a document, waiting or read
+    size_t                  held = 0;        // bytes of their decoded pages
     bool                    closed = false;
     uint64_t                count = 0;
     std::mutex              decoding;        // of images, one request at a time: each may take half a gigabyte
@@ -141,8 +144,13 @@ struct server {
         std::string text;
         for (const json & part : content) {
             const json type = part.is_object() ? part.value("type", json()) : json();
-            if (type == "text" && part.contains("text") && part["text"].is_string()) { text += part["text"].get_ref<const std::string &>(); continue; }
+            if (type == "text" && part.contains("text") && part["text"].is_string()) {
+                if ((text += part["text"].get_ref<const std::string &>()).size() > o.max_text) throw http_error{ 400, "the text is longer than " + std::to_string(o.max_text) + " bytes" };
+                continue;
+            }
             if (type != "image_url" || !part.contains("image_url")) throw http_error{ 400, "a part of content is neither text nor image_url" };
+            const size_t most = engine_documents(e) ? o.max_pages : 1;
+            if (q.job.pages.size() == most) throw http_error{ 400, most == 1 ? "the model reads one page a request" : "a request has at most " + std::to_string(most) + " pages" };
             const json & u = part["image_url"].is_object() && part["image_url"].contains("url") ? part["image_url"]["url"] : part["image_url"];
             if (!u.is_string()) throw http_error{ 400, "image_url has no url" };
             const std::string & url = u.get_ref<const std::string &>();
@@ -156,6 +164,13 @@ struct server {
             std::string err;
             std::lock_guard<std::mutex> one(decoding);
             if (!image_read(file, im, err, engine_orient(e))) throw http_error{ 400, page + err };
+            {
+                std::lock_guard<std::mutex> l(m);
+                if (q.bytes + im.px.size() > o.max_images) throw http_error{ 400, "the images are larger than " + std::to_string(o.max_images) + " bytes decoded" };
+                if (held + im.px.size() > o.max_images) throw http_error{ 503, "the images of the requests now read take the memory" };
+                held += im.px.size();
+                q.bytes += im.px.size();
+            }
             q.job.pages.push_back(std::move(im));
         }
         q.n_pages = q.job.pages.size();
@@ -175,7 +190,11 @@ struct server {
         return { { "prompt_tokens", q.r.n_prompt }, { "completion_tokens", q.r.ids.size() }, { "total_tokens", q.r.n_prompt + q.r.ids.size() } };
     }
 
-    static int status_of(const std::string & err) { return err.find("memory") != std::string::npos || err == "stopped" ? 503 : 400; }
+    // out of memory may pass, a failed GPU or model is the server's
+    static int status_of(const std::string & err) {
+        if (err == "stopped" || err.find("memory") != std::string::npos || err.find("Memory") != std::string::npos) return 503;
+        return !err.compare(0, 6, "Metal ") || !err.compare(0, 5, "CUDA ") || err == "no token could be chosen" ? 500 : 400;
+    }
 
     void complete(const httplib::Request & req, httplib::Response & res) {
         // a page in a browser cannot send this type to another site without asking first, and it gets no answer
@@ -196,10 +215,15 @@ struct server {
             q->gone = true;
             std::lock_guard<std::mutex> l(m);
             open--;
+            held -= q->bytes;
         });
         try {
             parse(req.body, *q);
-        } catch (const http_error & x) { answer(res, x.status, x.what); return; }
+        } catch (const http_error & x) {
+            if (x.status == 503) res.set_header("Retry-After", "5");
+            answer(res, x.status, x.what);
+            return;
+        }
         {
             std::lock_guard<std::mutex> l(m);
             if (closed) { answer(res, 503, "the server is shutting down"); return; }
@@ -300,6 +324,22 @@ struct server {
         q.cv.notify_all();
     }
 
+    static void end(request & q, const std::string & err) {
+        std::lock_guard<std::mutex> l(q.m);
+        q.err = err;
+        q.ended = true;
+        q.cv.notify_all();
+    }
+
+    // no more requests; those that wait, and with read those being read, end with err
+    void close(const std::string & err, bool read) {
+        std::lock_guard<std::mutex> l(m);
+        closed = true;
+        for (const request_ptr & q : waiting) end(*q, err);
+        waiting.clear();
+        if (read) for (const auto & r : reading) end(*r.second, err);
+    }
+
     void done(uint64_t id, bool ok, ocr_result & r, const std::string & err) {
         const auto it = reading.find(id);
         const request_ptr q = it->second;
@@ -363,20 +403,17 @@ bool serve(engine * e, const ocr_params & defaults, const server_options & o, co
     std::thread listener([&] { http.listen_after_bind(); });
     http.wait_until_ready();
     ready(port);
+    // the GPU cannot go on: every request is answered before the program ends
+    gpu_on_fatal([&](const std::string & why) {
+        s.close(why, true);
+        http.stop();
+        listener.join();
+    });
     engine_ocr_many(e, o.places, [&](ocr_job & job, bool idle) { return s.next(job, idle); },
                     [&](uint64_t id, bool ok, ocr_result & r, const std::string & why) { s.done(id, ok, r, why); },
                     [&](uint64_t id, const std::vector<int32_t> & ids) { return s.token(id, ids); });
-    {
-        std::lock_guard<std::mutex> l(s.m);
-        s.closed = true;
-        for (const request_ptr & q : s.waiting) {
-            std::lock_guard<std::mutex> k(q->m);
-            q->err = "stopped";
-            q->ended = true;
-            q->cv.notify_all();
-        }
-        s.waiting.clear();
-    }
+    gpu_on_fatal(nullptr);
+    s.close("stopped", false);
     http.stop();
     listener.join();
     return true;

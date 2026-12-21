@@ -5,8 +5,10 @@
 
 #include "gguf.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -32,8 +34,19 @@ void  gpu_close(gpu * g);
 // what the bits of a result depend on besides the code: "cuda sm_89", "metal <device name>"
 std::string gpu_arch(gpu * g);
 
-// out of GPU memory; what was allocated stays, and the ops encoded so far are of no use
+// out of GPU memory, or a GPU job failed; what was allocated stays, and the ops encoded so far are of no use
 struct gpu_error : std::runtime_error { using std::runtime_error::runtime_error; };
+// After some errors the GPU cannot be used again in this process (CUDA's sticky errors: a kernel that read outside its
+// memory, an assert, an ECC error). f is called with the error on the thread that met it, then the program ends.
+void  gpu_on_fatal(std::function<void(const std::string &)> f);
+extern std::atomic<int> gpu_fault_in;       // for tests: the n-th sync from now fails as a failed GPU job does; below 0: the next -n do
+extern bool gpu_fault_fatal;                // for tests: and the GPU cannot go on
+inline bool gpu_test_fault() {              // of the backends: whether this sync fails for a test
+    const int n = gpu_fault_in;
+    if (n == 0) return false;
+    gpu_fault_in = n > 0 ? n - 1 : n + 1;
+    return n < 0 || n == 1;
+}
 
 gbuf  gpu_alloc(gpu * g, size_t bytes);     // zeroed; throws gpu_error
 gbuf  gpu_try_alloc(gpu * g, size_t bytes); // zeroed; none if out of memory
@@ -42,7 +55,7 @@ void  gpu_free(gpu * g, gbuf b);            // nothing if it is free already
 void  gpu_write(gpu * g, gbuf b, const void * src, size_t bytes);
 void  gpu_read(gpu * g, gbuf b, void * dst, size_t bytes);   // syncs first
 void  gpu_copy(gpu * g, gbuf from, gbuf to, size_t bytes);
-void  gpu_sync(gpu * g);                    // run what was encoded and wait; Metal throws gpu_error if it failed
+void  gpu_sync(gpu * g);                    // run what was encoded and wait; throws gpu_error if it failed
 double gpu_last_ms(const gpu * g);          // GPU time of the last sync
 
 // The ops encoded between the two run as one replay (CUDA: a graph, updated in place when the ops repeat with new

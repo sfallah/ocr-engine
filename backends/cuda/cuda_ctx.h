@@ -11,8 +11,7 @@
 #include <utility>
 #include <vector>
 
-#define CUDA_CHECK(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
-    fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); abort(); } } while (0)
+#define CUDA_CHECK(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) eng::cuda_failed(e_, __FILE__, __LINE__, #x); } while (0)
 
 namespace eng {
 
@@ -28,6 +27,10 @@ struct gpu {
     std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> packed;   // model files laid out anew: a tensor's offset in the file -> in the buffer
     double               last_ms = 0;
 };
+
+// An error of one call leaves the GPU as it was and throws gpu_error; after a sticky one every call fails, and the
+// program ends. dead: it is sticky.
+[[noreturn]] void cuda_failed(cudaError_t e, const char * file, int line, const char * call, bool dead = false);
 
 // the stream ops queue their kernels on; the first op after a sync starts the timing of gpu_last_ms
 inline cudaStream_t cuda_stream(gpu * g) {
