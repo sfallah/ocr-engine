@@ -2069,10 +2069,45 @@ __global__ void k_dash_seqs_route(dash_seqs A, const float4 * IQ, const float4 *
     dash_route(r, s.pos, IQ + (size_t) i * 32, s.kbar, s.pages, QP[i], SEL + (size_t) i * 32, nullptr);
 }
 
+static_assert(DASH_KEYS % 32 == 0, "a block of the step takes 32 keys");
+
+// dash_scores of sequence z, key block x, head y: the keys go through shared memory as in scores_step, the sum is
+// that of dash_scores
 template <typename T>
 __global__ void k_dash_seqs_scores(dash_seqs A, const float4 * Q, const uint32_t * SEL, float * S, uint32_t * KP) {
     pdl_wait();
-    dash_scores(A.attn(blockIdx.z), Q, (const T *) A.s[blockIdx.z].k, SEL, S, KP);
+    __shared__ float ks[32][129];
+    __shared__ __align__(16) float qs[DASH_DIM];
+    const uint32_t i = blockIdx.z, h = blockIdx.y, lane = threadIdx.x, H = A.a.n_head, pos = A.s[i].pos, m0 = blockIdx.x * 32;
+    const uint32_t * sel = SEL + (size_t) i * 32;
+    const uint32_t nk = dash_n_keys(sel, pos);
+    if (m0 >= nk) return;
+    float bias = 0;
+    const uint32_t m = m0 + lane, j = m < nk ? dash_key(sel, pos, m, bias) : 0;
+    const float * q = (const float *) Q + ((size_t) i * H + h) * DASH_DIM;
+    for (uint32_t d = lane; d < DASH_DIM; d += 32) qs[d] = q[d];
+    const T * K = (const T *) A.s[i].k + (size_t) h * DASH_DIM + lane * 4;
+#pragma unroll
+    for (uint32_t r0 = 0; r0 < 32; r0 += 16) {
+        typename raw4_t<T>::type raw[16];
+#pragma unroll
+        for (uint32_t u = 0; u < 16; u++) {
+            const uint32_t ju = __shfl_sync(0xffffffffu, j, r0 + u);
+            raw[u] = m0 + r0 + u < nk ? ldraw(K + (size_t) ju * H * DASH_DIM) : typename raw4_t<T>::type{};
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < 16; u++) {
+            const float4 v = cvt4(raw[u]);
+            ks[r0 + u][lane * 4] = v.x; ks[r0 + u][lane * 4 + 1] = v.y; ks[r0 + u][lane * 4 + 2] = v.z; ks[r0 + u][lane * 4 + 3] = v.w;
+        }
+    }
+    __syncwarp();
+    float p = 0;
+#pragma unroll 16
+    for (uint32_t d = 0; d < DASH_DIM; d++) p = fmaf(qs[d], ks[lane][d], p);
+    if (m >= nk) return;
+    S[((size_t) i * H + h) * DASH_KEYS + m] = __fadd_rn(__fmul_rn(p, A.a.scale), bias);
+    if (h == 0) KP[(size_t) i * DASH_KEYS + m] = j;
 }
 
 template <typename T>
@@ -2161,7 +2196,7 @@ void op_dec_dash_seqs(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf iq, gbuf ik, gwe
         using T = decltype(t);
         pdl_launch(g, k_dash_seqs_rope<T>, dim3(n), dim3(128), 0, A, cuda_ptr(g, q), cuda_ptr(g, k), cuda_ptr(g, v), cuda_ptr(g, iq), cuda_ptr(g, ik));
         pdl_launch(g, k_dash_seqs_route, dim3(n), dim3(32), 0, A, cuda_ptr<float4>(g, iq), cuda_ptr<float4>(g, head.b), cuda_ptr<int>(g, qpage), SEL);
-        pdl_launch(g, k_dash_seqs_scores<T>, dim3(DASH_KEYS / 128, H, n), dim3(128), 0, A, cuda_ptr<float4>(g, q), SEL, S, KP);
+        pdl_launch(g, k_dash_seqs_scores<T>, dim3(DASH_KEYS / 32, H, n), dim3(32), 0, A, cuda_ptr<float4>(g, q), SEL, S, KP);
         pdl_launch(g, k_dash_seqs_mix<T>, dim3(hd / 8, H, n), dim3(32), 0, A, S, KP, SEL, cuda_ptr<float4>(g, y));
     };
     if (kv16) run(__half{}); else run(0.0f);
