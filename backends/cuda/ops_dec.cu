@@ -2110,10 +2110,54 @@ __global__ void k_dash_seqs_scores(dash_seqs A, const float4 * Q, const uint32_t
     if (h == 0) KP[(size_t) i * DASH_KEYS + m] = j;
 }
 
+// dash_mix of sequence z, values 32 x .. 32 x + 31 of head y: the rows of 32 keys go through shared memory, lane l
+// still takes keys l, l + 32, ...
 template <typename T>
 __global__ void k_dash_seqs_mix(dash_seqs A, const float * S, const uint32_t * KP, const uint32_t * SEL, float4 * Y) {
     pdl_wait();
-    dash_mix(A.attn(blockIdx.z), S, KP, (const T *) A.s[blockIdx.z].v, SEL, Y);
+    __shared__ uint32_t kps[DASH_KEYS];
+    __shared__ float es[DASH_KEYS];
+    __shared__ float4 vs[32][9];
+    const uint32_t i = blockIdx.z, h = blockIdx.y, lane = threadIdx.x, H = A.a.n_head, c4 = A.a.n_embd / 4;
+    const uint32_t nk = dash_n_keys(SEL + (size_t) i * 32, A.s[i].pos), col = h * (c4 / H) + blockIdx.x * 8;
+    const float * s = S + ((size_t) i * H + h) * DASH_KEYS;
+    const uint32_t * kp = KP + (size_t) i * DASH_KEYS;
+    float mx = -INFINITY;
+    for (uint32_t m = lane; m < nk; m += 32) { mx = fmaxf(mx, s[m]); kps[m] = kp[m]; }
+    mx = warp_max(mx);
+    float den = 0;
+    for (uint32_t m = lane; m < nk; m += 32) {
+        es[m] = expf(__fsub_rn(s[m], mx));
+        den = __fadd_rn(den, es[m]);
+    }
+    __syncwarp();
+    const T * V = (const T *) A.s[i].v;
+    float4 y[8];
+#pragma unroll
+    for (uint32_t c = 0; c < 8; c++) y[c] = make_float4(0, 0, 0, 0);
+    for (uint32_t m0 = 0; m0 < nk; m0 += 32) {
+        typename raw4_t<T>::type raw[8];
+#pragma unroll
+        for (uint32_t u = 0; u < 8; u++) {
+            const uint32_t m = m0 + lane / 8 + 4 * u;
+            raw[u] = m < nk ? ldraw(V + ((size_t) kps[m] * c4 + col + lane % 8) * 4) : typename raw4_t<T>::type{};
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < 8; u++) vs[lane / 8 + 4 * u][lane % 8] = cvt4(raw[u]);
+        __syncwarp();
+        if (m0 + lane < nk) {
+            const float e = es[m0 + lane];
+#pragma unroll
+            for (uint32_t c = 0; c < 8; c++) y[c] = fma4(e, vs[lane][c], y[c]);
+        }
+        __syncwarp();
+    }
+    den = dash_pairwise(den);
+#pragma unroll
+    for (uint32_t c = 0; c < 8; c++) {
+        const float4 t = dash_pairwise(y[c]);
+        if (lane == 0) Y[(size_t) i * c4 + col + c] = make_float4(__fdiv_rn(t.x, den), __fdiv_rn(t.y, den), __fdiv_rn(t.z, den), __fdiv_rn(t.w, den));
+    }
 }
 
 static_assert(sizeof(dash_seqs) <= 3500, "kernel arguments are limited to 4 KB");
@@ -2197,7 +2241,7 @@ void op_dec_dash_seqs(dec_ops * o, gbuf q, gbuf k, gbuf v, gbuf iq, gbuf ik, gwe
         pdl_launch(g, k_dash_seqs_rope<T>, dim3(n), dim3(128), 0, A, cuda_ptr(g, q), cuda_ptr(g, k), cuda_ptr(g, v), cuda_ptr(g, iq), cuda_ptr(g, ik));
         pdl_launch(g, k_dash_seqs_route, dim3(n), dim3(32), 0, A, cuda_ptr<float4>(g, iq), cuda_ptr<float4>(g, head.b), cuda_ptr<int>(g, qpage), SEL);
         pdl_launch(g, k_dash_seqs_scores<T>, dim3(DASH_KEYS / 32, H, n), dim3(32), 0, A, cuda_ptr<float4>(g, q), SEL, S, KP);
-        pdl_launch(g, k_dash_seqs_mix<T>, dim3(hd / 8, H, n), dim3(32), 0, A, S, KP, SEL, cuda_ptr<float4>(g, y));
+        pdl_launch(g, k_dash_seqs_mix<T>, dim3(hd / 32, H, n), dim3(32), 0, A, S, KP, SEL, cuda_ptr<float4>(g, y));
     };
     if (kv16) run(__half{}); else run(0.0f);
     CUDA_LAUNCHED();
