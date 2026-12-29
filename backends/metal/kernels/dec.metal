@@ -956,26 +956,33 @@ kernel void dash_route(constant DashRouteArgs & a [[buffer(0)]], device const fl
     }
     const int qp = QP[t];
     device const float4 * q = IQ + (ulong) t * 32;
+    // the candidates are prompt blocks: only they get a score, unless there is none
+    const uint nb = min(n_rem, a.n_pages);
     uint n_cand = 0;
-    for (uint b = ti; b < n_rem; b += 32) {
-        const float z = dot128(q, KBAR + (ulong) b * 32) * DASH_INV_SQRT_D;
-        if (a.z) Z[(ulong) t * a.n_blocks + b] = z;
-        const int2 pg = b < a.n_pages ? PAGES[b] : int2(-1, -1);
+    for (uint b = ti; b < nb; b += 32) {
+        const int2 pg = PAGES[b];
         const bool c = qp >= 0 && pg.x >= 0 && pg.x <= qp && qp <= pg.y;
-        xs[b] = z * a.idx_scale;
         cs[b] = c;
         n_cand += c;
     }
     n_cand = simd_sum(n_cand);
-    if (n_cand == 0) n_cand = n_rem;   // no candidate: every remote block is one
-    else for (uint b = ti; b < n_rem; b += 32) if (!cs[b]) xs[b] = -INFINITY;
+    const bool all = n_cand == 0;   // no candidate: every remote block is one
+    const uint n_scan = all ? n_rem : nb;
+    if (all) n_cand = n_rem;
+    for (uint b = ti; b < (a.z ? n_rem : n_scan); b += 32) {
+        const bool c = all || (b < nb && cs[b]);
+        if (!c && !a.z) { xs[b] = -INFINITY; continue; }
+        const float z = dot128(q, KBAR + (ulong) b * 32) * DASH_INV_SQRT_D;
+        if (a.z) Z[(ulong) t * a.n_blocks + b] = z;
+        xs[b] = c ? z * a.idx_scale : -INFINITY;
+    }
     uint m = min(n_cand, 16u);
     float xv[16];
     uint xi[16];
     for (uint r = 0; r < m; ++r) {   // the best left, ties to the lower block
         float best = -INFINITY;
         uint bi = 0xffffffffu;
-        for (uint b = ti; b < n_rem; b += 32) if (xs[b] > best) { best = xs[b]; bi = b; }
+        for (uint b = ti; b < n_scan; b += 32) if (xs[b] > best) { best = xs[b]; bi = b; }
         const float bv = simd_max(best);
         const uint pick = simd_min(best == bv ? bi : 0xffffffffu);
         if (pick == 0xffffffffu) { m = r; break; }   // nothing finite is left

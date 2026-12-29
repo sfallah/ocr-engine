@@ -253,6 +253,16 @@ int main(int argc, char ** argv) {
             std::vector<float> z(read(bz, S * nblk), got.data() + S * nblk);
             std::vector<dash_sel> ours(S);
             gpu_read(g, bsel, ours.data(), S * sizeof(dash_sel));
+            // without the scores, as the engine routes: the same bits
+            std::vector<dash_sel> plain(S);
+            memset(plain.data(), 0xff, S * sizeof(dash_sel));
+            gpu_write(g, bsel, plain.data(), S * sizeof(dash_sel));
+            dec_dash_route(line, il, bq, bk, bsel, {}, (uint32_t) S);
+            gpu_read(g, bsel, plain.data(), S * sizeof(dash_sel));
+            size_t n_plain = 0;
+            for (size_t t = 0; t < S; t++)
+                n_plain += !same_blocks(plain[t], ours[t]) || memcmp(plain[t].bias, ours[t].bias, ours[t].n * sizeof(float));
+            CHECK_EQ(n_plain, (size_t) 0);
             const std::vector<dash_sel> theirs = hf_sel(topi, bias, valid);
             std::vector<float> zr, zh;
             for (size_t t = 0; t < S; t++)
