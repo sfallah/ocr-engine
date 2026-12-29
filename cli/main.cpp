@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +152,7 @@ int main(int argc, char ** argv) {
     if (http) {
         if (places) so.places = (uint32_t) places;
         so.plain = plain;
+        if (stats) so.stats = [](const std::string & line) { fprintf(stderr, "%s\n", line.c_str()); };
         so.model = fs::path(lm).stem().string();
         if (so.host != "127.0.0.1" && so.host != "localhost" && so.host != "::1")
             fprintf(stderr, "warning: %s can be reached from other machines, and there is no password\n", so.host.c_str());
@@ -168,7 +170,7 @@ int main(int argc, char ** argv) {
     };
     const auto finish = [&](const ocr_result & r, size_t n_pages, std::string & text) {
         text = (!plain ? r.text : n_pages > 1 ? plain_pages(r.text, n_pages) : strip_grounding(r.text)) + "\n";
-        if (stats) {
+        if (stats && out_dir.empty()) {
             const int n = (int) r.ids.size();
             fprintf(stderr, "prompt %d tokens, generated %d%s\n", r.n_prompt, n, r.hit_limit ? " (token limit reached)" : "");
             fprintf(stderr, "preprocess %.1f ms, encode %.1f ms, prefill %.1f ms, first token %.1f ms, decode %.1f ms (%.1f tok/s)\n",
@@ -185,12 +187,14 @@ int main(int argc, char ** argv) {
     std::string text;
     std::vector<image_u8> pages;
     if (!out_dir.empty()) {
-        size_t at = 0, ended = 0, failed = 0;
-        const auto report = [&](size_t i, const std::string & why) {
+        size_t at = 0, ended = 0, failed = 0, tokens = 0;
+        const auto report = [&](size_t i, const std::string & why, const std::string & times = "") {
             const bool named = why.rfind(images[i], 0) == 0;
-            fprintf(stderr, "[%zu/%zu] %s%s%s\n", ++ended, images.size(), named ? "" : images[i].c_str(), why.empty() || named ? "" : ": ", why.c_str());
+            const std::string & more = why.empty() ? times : why;
+            fprintf(stderr, "[%zu/%zu] %s%s%s\n", ++ended, images.size(), named ? "" : images[i].c_str(), more.empty() || named ? "" : ": ", more.c_str());
             failed += !why.empty();
         };
+        const auto t0 = std::chrono::steady_clock::now();
         engine_ocr_many(e, places ? (uint32_t) places : 8, [&](ocr_job & job, bool) {
             for (; at < images.size(); at++) {
                 if (!load({ images[at] }, job.pages)) { report(at, err); continue; }
@@ -206,8 +210,14 @@ int main(int argc, char ** argv) {
             std::ofstream f(to, std::ios::binary);
             f << text;
             f.close();
-            report(i, f ? "" : "cannot write " + to.string());
+            if (f) tokens += r.ids.size();
+            report(i, f ? "" : "cannot write " + to.string(), stats ? stats_line(r) : "");
         });
+        if (stats) {
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const size_t n = images.size() - failed;
+            fprintf(stderr, "%zu pages, generated %zu tokens in %.1f s without loading the models: %.1f pages/min, %.1f tok/s\n", n, tokens, s, n / s * 60, tokens / s);
+        }
         ok = failed == 0;
         if (failed) fprintf(stderr, "%zu of %zu pages failed\n", failed, images.size());
     } else if (!serve) {

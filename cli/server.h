@@ -24,7 +24,11 @@ struct server_options {
     size_t      max_text = 1u << 16;
     bool        plain = false;      // without the grounding markup
     std::string model = "ocr";      // its name in the answers
+    std::function<void(const std::string & line)> stats;   // gets a line for every document that ends, on the GPU's thread
 };
+
+// the token counts and times of a document that was read together with others
+std::string stats_line(const ocr_result & r);
 
 // Serves until stop is true; ready gets the port. False with err if it cannot listen.
 bool serve(engine * e, const ocr_params & defaults, const server_options & o, const std::atomic<bool> & stop, const std::function<void(int port)> & ready,

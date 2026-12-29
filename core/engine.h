@@ -90,6 +90,9 @@ bool        engine_strips(const engine * e);
 
 // whether the model's release turns an image by its EXIF orientation (image_load's orient); Unlimited-OCR-2 does not
 bool engine_orient(const engine * e);
+// page is the <PAGE> its page guard counts, -1 for a model without that guard
+struct token_ids { int32_t eos, page, n_vocab; };
+token_ids engine_token_ids(const engine * e);
 // reads documents of several pages, not only single pages
 bool engine_documents(const engine * e);
 

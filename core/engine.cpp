@@ -541,6 +541,7 @@ bool engine_ocr_pages(engine * e, const std::vector<image_u8> & pages, const ocr
 
 std::string engine_text(const engine * e, const int32_t * ids, size_t n) { return e->tok.decode(ids, n - (n && ids[n - 1] == e->tok.eos())); }
 bool        engine_strips(const engine * e) { return !e->dash; }
+token_ids   engine_token_ids(const engine * e) { return { e->tok.eos(), e->page_id, e->tok.n_vocab() }; }
 
 uint32_t engine_places_max() { return dec_seqs_max(); }
 

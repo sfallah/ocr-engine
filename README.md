@@ -89,8 +89,12 @@ print(r.choices[0].message.content)
 - A request has one page for the DeepSeek models and at most 32 for the others, a body of 100 MiB and a text of 64 KiB at
   most. Decoded pages of all requests take 8 GiB at most; past that a request gets a 503.
 - Text in the message replaces the model's default prompt. The place of the image is filled in unless the text has `<image>`.
-- `max_tokens`, `stream`, `stream_options.include_usage` and the release servers' `images_config` are read. A temperature
-  other than 0 or `n` other than 1 is an error, other fields are ignored.
+- `max_tokens`, `stream`, `stream_options.include_usage` and the release servers' `images_config` and `custom_params` are
+  read. A temperature other than 0 or `n` other than 1 is an error, other fields are ignored.
+- `custom_params` sets the guards of one request: `ngram_size` and `window_size` (0 in either turns the repetition guard
+  off), `whitelist_token_ids` (tokens it never bans), and for Unlimited-OCR-2 `max_page_tokens` (0: no limit),
+  which turns the page guard on if the server runs without it. `page_token_id` and `eos_token_id` have to be the model's.
+  What is left out keeps the default, any other name in it is an error.
 - Requests are read together like the pages of a folder, and each gets the text it gets alone.
 - It can be reached from this machine only, unless `--host` says otherwise. There is no password and no TLS.
 
@@ -103,7 +107,7 @@ print(r.choices[0].message.content)
 | `--guard n`, `--guard-window n` | repetition guard; `--guard 0` turns it off |
 | `--max-tokens n` | stop after n tokens |
 | `--plain` | drop the grounding tags from the output; several pages of Unlimited-OCR: the `result.md` layout (not for Unlimited-OCR-2) |
-| `--stats` | print token counts and timings to stderr |
+| `--stats` | print token counts and timings to stderr; with `--out` a line per page and the total, with `serve` a line per request; their decode times include the work on pages read at the same time |
 | `--kv-f32`, `--kv-f16` | the attention cache in f32 or f16; default f16, for Unlimited-OCR-2 f32 |
 | `--out folder` | every image on its own, its text in this folder |
 | `--places n` | with `--out` and `serve`: pages decoded together, 1 to 32, default 8 |

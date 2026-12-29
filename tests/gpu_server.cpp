@@ -66,14 +66,14 @@ reply ask(int port, const json & b, size_t hang_up_after = SIZE_MAX, int patienc
 }
 
 // f with the port while the engine serves on this thread; seconds from the end of f to the end of the server
-double with_server(engine * e, server_options o, const std::function<void(int, std::atomic<bool> &)> & f) {
+double with_server(engine * e, server_options o, const std::function<void(int, std::atomic<bool> &)> & f, const ocr_params * defaults = nullptr) {
     using clock = std::chrono::steady_clock;
     std::atomic<bool> stop{false};
     std::thread t;
     std::string err;
     clock::time_point end;
     o.port = 0;
-    const bool ok = serve(e, engine_defaults(e), o, stop, [&](int port) { t = std::thread([&, port] { f(port, stop); end = clock::now(); stop = true; }); }, err);
+    const bool ok = serve(e, defaults ? *defaults : engine_defaults(e), o, stop, [&](int port) { t = std::thread([&, port] { f(port, stop); end = clock::now(); stop = true; }); }, err);
     CHECK(ok);
     if (t.joinable()) t.join();
     return std::chrono::duration<double>(clock::now() - end).count();
@@ -86,7 +86,7 @@ json image_part(const std::string & path) {
 }
 
 // What the clients on the model cards send, against the engine called with the same settings
-struct card { const char * text; bool text_first; std::vector<std::string> pages; json config; const char * mode; };
+struct card { const char * text; bool text_first; std::vector<std::string> pages; json config; const char * mode; json params; };
 
 void check_cards(int port, const std::string & eval, const std::vector<card> & cards, const std::vector<std::string> & want) {
     for (size_t i = 0; i < cards.size(); i++) {
@@ -99,11 +99,105 @@ void check_cards(int port, const std::string & eval, const std::vector<card> & c
         b["images_config"] = c.config;
         b["skip_special_tokens"] = false;
         b["custom_logit_processor"] = "x";
-        b["custom_params"] = { { "ngram_size", 35 }, { "window_size", c.pages.size() > 1 ? 1024 : 128 } };
+        if (!c.params.is_null()) b["custom_params"] = c.params;
         const reply r = ask(port, b);
         CHECK(r.status == 200 && r.end && r.finish == "stop" && !r.text.empty() && r.text == want[i]);
         printf("  card %zu: %zu pages, %s, %zu characters\n", i, c.pages.size(), c.mode, r.text.size());
     }
+}
+
+// custom_params: each request gets the text of the engine called with these settings, next to requests without them, and
+// every setting changes the text
+void check_guards(engine * e, const std::string & eval, const std::vector<std::string> & page, const std::vector<std::string> & document) {
+    struct setting { json params; bool pages; std::function<void(ocr_params &)> set; };
+    const auto window = [](ocr_params & p, int n, int w) { p.guard.n = n; p.guard.window = p.guard_window_pages = w; };
+    std::vector<setting> sets = {
+        { nullptr, false, [](ocr_params &) {} },
+        { { { "ngram_size", 4 }, { "window_size", 40 } }, false, [&](ocr_params & p) { window(p, 4, 40); } },
+        { { { "ngram_size", 4 }, { "window_size", 400 } }, false, [&](ocr_params & p) { window(p, 4, 400); } },
+    };
+    // the token the guard bans first, allowed (filled in below)
+    int32_t banned = -1;
+    sets.push_back({ { { "ngram_size", 4 }, { "window_size", 400 } }, false, [&](ocr_params & p) { window(p, 4, 400); p.guard.whitelist = { banned }; } });
+    if (engine_documents(e)) {
+        sets.push_back({ nullptr, true, [](ocr_params &) {} });
+        sets.push_back({ { { "ngram_size", 4 }, { "window_size", 40 } }, true, [&](ocr_params & p) { window(p, 4, 40); } });
+    }
+    if (engine_token_ids(e).page >= 0) sets.push_back({ { { "max_page_tokens", 60 } }, true, [](ocr_params & p) { p.max_page_tokens = 60; } });
+    std::vector<std::string> want;
+    std::vector<std::vector<int32_t>> ids;
+    std::vector<json> asked;
+    for (setting & s : sets) {
+        if (ids.size() == 3) {
+            const size_t n = std::min(ids[0].size(), ids[2].size());
+            const size_t at = std::mismatch(ids[0].begin(), ids[0].begin() + n, ids[2].begin()).first - ids[0].begin();
+            CHECK(at < n);
+            banned = ids[0][at];
+            s.params["whitelist_token_ids"] = { banned };
+        }
+        std::vector<image_u8> pages;
+        std::string err;
+        json content = json::array();
+        for (const std::string & f : s.pages ? document : page) {
+            pages.emplace_back();
+            CHECK(image_load(eval + f, pages.back(), err, engine_orient(e)));
+            content.push_back(image_part(eval + f));
+        }
+        ocr_params p = engine_defaults(e);
+        s.set(p);
+        ocr_result r;
+        CHECK(engine_ocr_pages(e, pages, p, r, err) && !r.text.empty());
+        printf("  %s: %zu tokens%s\n", s.params.dump().c_str(), r.ids.size(), r.hit_limit ? ", the limit" : "");
+        for (const std::string & other : want) CHECK(other != r.text);
+        want.push_back(r.text);
+        ids.push_back(r.ids);
+        asked.push_back(body({ content, "", 0 }, want.size() % 2));
+        if (!s.params.is_null()) asked.back()["custom_params"] = s.params;
+    }
+    // off is the engine with n = 0: with a default guard that never acts on the page it could not be told from ignored
+    std::vector<std::string> lines;
+    server_options o;
+    o.stats = [&](const std::string & line) { lines.push_back(line); };
+    ocr_params narrow = engine_defaults(e), off = narrow;
+    narrow.guard.n = 4; narrow.guard.window = narrow.guard_window_pages = 40;
+    off.guard.n = 0;
+    std::vector<image_u8> one(1);
+    std::string err;
+    ocr_result none;
+    CHECK(image_load(eval + page[0], one[0], err, engine_orient(e)) && engine_ocr_pages(e, one, off, none, err) && none.text != want[1]);
+    with_server(e, o, [&](int port, std::atomic<bool> &) {
+        std::vector<reply> got(asked.size());
+        std::vector<std::thread> ts;
+        for (size_t i = 0; i < asked.size(); i++) ts.emplace_back([&, i] { got[i] = ask(port, asked[i]); });
+        for (std::thread & t : ts) t.join();
+        for (size_t i = 0; i < asked.size(); i++) CHECK(got[i].status == 200 && got[i].end && got[i].text == want[i]);
+        const auto bad = [&](const json & params) { json b = asked[0]; b["custom_params"] = params; return ask(port, b).status; };
+        const token_ids ids = engine_token_ids(e);
+        for (const json & params : { json(3), json::array({ 1 }), json{ { "ngram_size", "35" } }, json{ { "ngram_size", 3.5 } }, json{ { "window_size", true } }, json{ { "ngram", 35 } },
+                                     json{ { "whitelist_token_ids", 5 } }, json{ { "whitelist_token_ids", { "a" } } }, json{ { "whitelist_token_ids", { -1 } } },
+                                     json{ { "whitelist_token_ids", { ids.n_vocab } } }, json{ { "whitelist_token_ids", std::vector<int>(1001, 5) } },
+                                     json{ { "eos_token_id", ids.eos + 1 } }, json{ { "page_token_id", ids.eos } }, json{ { "max_page_tokens", ids.page < 0 ? json(5) : json("5") } } })
+            CHECK_EQ(bad(params), 400);
+    });
+    CHECK_EQ(lines.size(), asked.size());
+    for (const std::string & line : lines) CHECK(line.find(" tokens, generated ") != std::string::npos);
+    // 0 in either is off, a huge value is not, and what is left out or null keeps the server's setting
+    with_server(e, server_options(), [&](int port, std::atomic<bool> &) {
+        const auto with = [&](const json & params) { json b = asked[0]; b["custom_params"] = params; const reply r = ask(port, b); CHECK_EQ(r.status, 200); return r.text; };
+        CHECK(with({ { "window_size", 0 } }) == none.text);
+        CHECK(with({ { "ngram_size", 0 } }) == none.text);
+        CHECK(with({ { "ngram_size", -1 } }) == none.text);
+        CHECK(with({ { "window_size", 0 }, { "ngram_size", 4 } }) == none.text);
+        CHECK(with({ { "ngram_size", nullptr }, { "window_size", 40 } }) == want[1]);
+        CHECK(with(json::object()) == want[1]);
+        CHECK(with({ { "window_size", 400 } }) == want[2]);
+        CHECK(with({ { "ngram_size", UINT64_MAX } }) == none.text);
+    }, &narrow);
+    if (engine_token_ids(e).page < 0) return;
+    // a limit for a page turns the page guard on
+    ocr_params free = engine_defaults(e);
+    free.page_guard = false;
+    with_server(e, server_options(), [&](int port, std::atomic<bool> &) { CHECK(ask(port, asked.back()).text == want.back()); }, &free);
 }
 
 int open_requests(int port) {
@@ -126,13 +220,18 @@ int main(int argc, char ** argv) {
           { { "test-multi-grid.jpg" }, { "test-1-positive.png" }, { "test-1-positive.png", "test-multi-grid.jpg" } } },
     };
     const std::string p1 = "uocr2-paper-p1.png", p2 = "uocr2-paper-p2.png", one = "test-1-positive.png";
+    const auto ngrams = [](int window, bool pages = false) {
+        json p = { { "ngram_size", 35 }, { "window_size", window } };
+        if (pages) p.update({ { "page_token_id", 128827 }, { "eos_token_id", 1 }, { "max_page_tokens", 20000 } });
+        return p;
+    };
     const std::vector<card> cards[] = {
-        { { "<image>\nFree OCR.", false, { one }, nullptr, "gundam" }, { "Free OCR.", true, { one }, { { "image_mode", "small" } }, "small" } },
-        { { "document parsing.", true, { one }, { { "image_mode", "gundam" } }, "gundam" }, { "document parsing.", true, { one }, { { "image_mode", "base" } }, "base" },
-          { "Multi page parsing.", true, { p1, p2 }, { { "image_mode", "base" } }, "base" }, { "Multi page parsing.", true, { p1, p1 }, { { "image_mode", "base" } }, "base" } },
-        { { "<PAGE><image>Multi page parsing.", false, { one }, { { "crop_mode", true } }, "gundam" },
-          { "<PAGE><image><PAGE><image>Multi page parsing.", false, { p1, p2 }, { { "crop_mode", true } }, "gundam" },
-          { "<PAGE><image><PAGE><image>Multi page parsing.", false, { p1, p2 }, { { "crop_mode", false } }, "base" } },
+        { { "<image>\nFree OCR.", false, { one }, nullptr, "gundam", nullptr }, { "Free OCR.", true, { one }, { { "image_mode", "small" } }, "small", nullptr } },
+        { { "document parsing.", true, { one }, { { "image_mode", "gundam" } }, "gundam", ngrams(128) }, { "document parsing.", true, { one }, { { "image_mode", "base" } }, "base", ngrams(128) },
+          { "Multi page parsing.", true, { p1, p2 }, { { "image_mode", "base" } }, "base", ngrams(1024) }, { "Multi page parsing.", true, { p1, p1 }, { { "image_mode", "base" } }, "base", ngrams(1024) } },
+        { { "<PAGE><image>Multi page parsing.", false, { one }, { { "crop_mode", true } }, "gundam", ngrams(128, true) },
+          { "<PAGE><image><PAGE><image>Multi page parsing.", false, { p1, p2 }, { { "crop_mode", true } }, "gundam", ngrams(1024, true) },
+          { "<PAGE><image><PAGE><image>Multi page parsing.", false, { p1, p2 }, { { "crop_mode", false } }, "base", ngrams(1024, true) } },
     };
     const std::string only = argc > 3 ? argv[3] : "";
     for (const auto & s : sets) {
@@ -189,6 +288,7 @@ int main(int argc, char ** argv) {
             want.push_back(r.text);
         }
         with_server(e, server_options(), [&](int port, std::atomic<bool> &) { check_cards(port, eval, cs, want); });
+        check_guards(e, eval, s.docs[first ? 0 : 1], s.docs.back());   // pages on which a guard of 4 acts
 
         // The next k allocations fail when a page with tiles joins texts that are streamed: some of these lose their
         // memory and are read again from the first token, or all end with an error

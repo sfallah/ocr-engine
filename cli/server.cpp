@@ -99,6 +99,44 @@ int whole(const json & v, const char * name) {
     return v > INT32_MAX ? INT32_MAX : v.get<int>();
 }
 
+// custom_params, the guards' settings of the release's SGLang servers; what is not given stays as it is
+void read_guards(const json & c, const token_ids & ids, ocr_params & p) {
+    if (!c.is_object()) throw http_error{ 400, "custom_params is an object" };
+    bool off = false;
+    for (auto it = c.begin(); it != c.end(); ++it) {
+        const std::string & key = it.key();
+        const json & v = it.value();
+        if (v.is_null()) continue;
+        const std::string name = "custom_params." + key.substr(0, 64);
+        const auto number = [&](const json & x) {
+            if (!x.is_number_integer()) throw http_error{ 400, name + (&x == &v ? " is a whole number" : " holds whole numbers") };
+            if (x.is_number_unsigned()) return (int) std::min<uint64_t>(x.get<uint64_t>(), INT32_MAX);
+            return (int) std::min<int64_t>(std::max<int64_t>(x.get<int64_t>(), 0), INT32_MAX);
+        };
+        if (key == "ngram_size") {
+            p.guard.n = number(v);
+        } else if (key == "window_size") {
+            p.guard.window = p.guard_window_pages = number(v);
+            off = p.guard.window == 0;   // for ngram_guard 0 is the whole sequence
+        } else if (key == "whitelist_token_ids") {
+            if (!v.is_array() || v.size() > 1000) throw http_error{ 400, name + " is a list of at most 1000 token ids" };
+            p.guard.whitelist.clear();
+            for (const json & id : v) {
+                p.guard.whitelist.push_back(number(id));
+                if (id < 0 || id >= ids.n_vocab) throw http_error{ 400, name + " has an id that is not a token's" };
+            }
+        } else if (key == "max_page_tokens" || key == "page_token_id") {
+            if (ids.page < 0) throw http_error{ 400, name + ": the model has no page guard" };
+            if (key == "max_page_tokens") p.max_page_tokens = number(v);
+            else if (number(v) != ids.page) throw http_error{ 400, name + " is " + std::to_string(ids.page) + " for this model" };
+            p.page_guard = true;
+        } else if (key == "eos_token_id") {
+            if (number(v) != ids.eos) throw http_error{ 400, name + " is " + std::to_string(ids.eos) + " for this model" };
+        } else throw http_error{ 400, name + " is not supported" };
+    }
+    if (off) p.guard.n = 0;
+}
+
 struct server {
     engine *               e;
     const ocr_params &     defaults;
@@ -136,6 +174,7 @@ struct server {
             if (c.contains("image_mode") && c["image_mode"].is_string()) mode = c["image_mode"];
             if (!mode.empty() && !engine_mode(e, mode, p, err)) throw http_error{ 400, err };
         }
+        if (given("custom_params")) read_guards(j["custom_params"], engine_token_ids(e), p);
 
         if (!given("messages") || !j["messages"].is_array() || j["messages"].size() != 1 || !j["messages"][0].is_object() || j["messages"][0].value("role", json()) != "user")
             throw http_error{ 400, "messages holds one message, of the user" };
@@ -345,6 +384,7 @@ struct server {
         const request_ptr q = it->second;
         reading.erase(it);
         const size_t n = q->n_pages;
+        if (o.stats) o.stats("request " + std::to_string(id) + ", " + std::to_string(n) + (n == 1 ? " page: " : " pages: ") + (ok ? stats_line(r) : err));
         std::lock_guard<std::mutex> l(q->m);
         if (ok) q->text = !o.plain ? r.text : n > 1 ? plain_pages(r.text, n) : strip_grounding(r.text);
         q->r = std::move(r);
@@ -356,6 +396,13 @@ struct server {
 };
 
 } // namespace
+
+std::string stats_line(const ocr_result & r) {
+    char s[300];
+    snprintf(s, sizeof s, "prompt %d tokens, generated %zu%s, preprocess %.1f ms, encode %.1f ms, prefill %.1f ms, first token %.1f ms, decode %.1f ms",
+             r.n_prompt, r.ids.size(), r.hit_limit ? " (token limit reached)" : "", r.preprocess_ms, r.encode_ms, r.prefill_ms, r.first_token_ms, r.decode_ms);
+    return s;
+}
 
 bool serve(engine * e, const ocr_params & defaults, const server_options & o, const std::atomic<bool> & stop, const std::function<void(int port)> & ready,
            std::string & err) {
