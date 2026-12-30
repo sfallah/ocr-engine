@@ -368,12 +368,17 @@ void seq_grow(const decoder * d, dec_seq & s) {
     const auto copy = [&](gbuf a, gbuf b, size_t row) {
         for (size_t il = 0; il < d->n_layer; il++) gpu_copy(d->g, { a.id, a.offset + il * from * row }, { b.id, b.offset + il * to * row }, s.n_pos * row);
     };
-    copy(s.kc, t.kc, c);
-    copy(s.vc, t.vc, c);
-    copy(s.ikc, t.ikc, DASH_DIM * 4);
-    for (uint32_t il = 0; il < d->n_layer; il++) gpu_copy(d->g, kbar(&s, il), kbar(&t, il), (size_t) (s.n_pos / DASH_BLOCK) * DASH_DIM * 4);
-    gpu_copy(d->g, s.rows, t.rows, (size_t) s.n_pos * DASH_DIM * 4);
-    seq_free(d->g, s);
+    try {
+        copy(s.kc, t.kc, c);
+        copy(s.vc, t.vc, c);
+        copy(s.ikc, t.ikc, DASH_DIM * 4);
+        for (uint32_t il = 0; il < d->n_layer; il++) gpu_copy(d->g, kbar(&s, il), kbar(&t, il), (size_t) (s.n_pos / DASH_BLOCK) * DASH_DIM * 4);
+        gpu_copy(d->g, s.rows, t.rows, (size_t) s.n_pos * DASH_DIM * 4);
+        seq_free(d->g, s);
+    } catch (...) {   // a GPU job failed
+        seq_free(d->g, t);
+        throw;
+    }
     s.n_ctx = t.n_ctx; s.kc = t.kc; s.vc = t.vc; s.rows = t.rows; s.ikc = t.ikc; s.kbar = t.kbar;
 }
 

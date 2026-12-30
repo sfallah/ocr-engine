@@ -77,9 +77,9 @@ void cuda_failed(cudaError_t e, const char * file, int line, const char * call, 
 
 gbuf gpu_try_alloc(gpu * g, size_t bytes) {
     if (gpu_fail_in < 0 ? gpu_fail_in++ : gpu_fail_in && --gpu_fail_in == 0) return {};
+    gpu_sync(g);   // first: it can throw
     char * p = nullptr;
     if (cudaMalloc(&p, bytes ? bytes : 16) != cudaSuccess) { cudaGetLastError(); return {}; }
-    gpu_sync(g);
     CUDA_CHECK(cudaMemsetAsync(p, 0, bytes ? bytes : 16, g->stream));
     CUDA_CHECK(cudaStreamSynchronize(g->stream));
     return add_buffer(g, p);
