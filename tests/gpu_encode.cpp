@@ -49,7 +49,7 @@ int main(int argc, char ** argv) {
     const op_diff d = op_compare(got.data(), want.as<float>(), got.size());
     std::sort(ms.begin() + 1, ms.end());
     check_fingerprint("projector output", fnv1a(got.data(), got.size() * 4), gpu_arch(g),
-                      { { "metal Apple M3 Max", 0x1831cd5a91bc3c00ull }, { "cuda sm_89", 0x9bf86070398ef8b3ull }, { "cuda sm_121", 0x79fdf76771f5ce32ull } });
+                      { { "metal Apple M3 Max", 0x1831cd5a91bc3c00ull }, { "cuda sm_89", 0x9bf86070398ef8b3ull }, { "cuda sm_121", 0x79fdf76771f5ce32ull }, { "cuda sm_61", 0x0a20123c6fd7fbe4ull } });
     printf("file -> projector output: rel L2 %.2e, max abs %.2e against the HF fp32 dump (gate 3e-4)\n", d.rel, d.max_abs);
     printf("encode, one command buffer: first run %.1f ms, warm median %.1f ms, min %.1f ms\n", ms[0], ms[1 + (ms.size() - 1) / 2], ms[1]);
     CHECK(d.rel <= 3e-4);

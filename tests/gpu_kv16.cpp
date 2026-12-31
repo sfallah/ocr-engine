@@ -66,9 +66,9 @@ int main(int argc, char ** argv) {
             gpu_read(g, bl, forced_logits.data(), forced_logits.size() * 4);
             const uint64_t hash = fnv1a(forced_logits.data(), forced_logits.size() * 4);
             if (f16) check_fingerprint("f16 cache: teacher-forced logits", hash, gpu_arch(g),
-                                       { { "metal Apple M3 Max", 0x983b3e1d127f8d3eull }, { "cuda sm_89", 0x35c2e9a73cd5483aull }, { "cuda sm_121", 0xb59b76c298bb5c10ull } });
+                                       { { "metal Apple M3 Max", 0x983b3e1d127f8d3eull }, { "cuda sm_89", 0x35c2e9a73cd5483aull }, { "cuda sm_121", 0xb59b76c298bb5c10ull }, { "cuda sm_61", 0xc27c3476a914f237ull } });
             else check_fingerprint("f32 cache: teacher-forced logits", hash, gpu_arch(g),
-                                   { { "metal Apple M3 Max", 0x8ec8e55cc74a2eaeull }, { "cuda sm_89", 0xad7b903ba405de42ull }, { "cuda sm_121", 0xbecb84a227bf2f02ull } });
+                                   { { "metal Apple M3 Max", 0x8ec8e55cc74a2eaeull }, { "cuda sm_89", 0xad7b903ba405de42ull }, { "cuda sm_121", 0xbecb84a227bf2f02ull }, { "cuda sm_61", 0xc97e0aed19aa567dull } });
 
             std::vector<int32_t> out;
             size_t same_bits = 0;

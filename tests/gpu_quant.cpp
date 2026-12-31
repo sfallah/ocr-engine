@@ -76,7 +76,8 @@ void op_cases(const std::string & models, const std::string & goldens) {
             op_dec_linear(o, { bx.id, r * n_in * 4 }, w, by, {}, 1, (uint32_t) n_in, (uint32_t) n_out);
             same += memcmp(get(g, by, n_out).data(), &got[r * n_out], n_out * 4) == 0;
         }
-        printf("  %-20s %-5s %4zu -> %-6zu n=%-3zu rel %.2e  step %zu/%zu\n", k.name.c_str(), tensor_type_name(w.type), n_in, n_out, n, df.rel, same, n);
+        printf("  %-20s %-5s %4zu -> %-6zu n=%-3zu rel %.2e  step %zu/%zu  bits %016llx\n", k.name.c_str(), tensor_type_name(w.type), n_in, n_out, n, df.rel, same, n,
+               (unsigned long long) fnv1a(got.data(), got.size() * 4));
         CHECK(df.rel <= tol);
         CHECK_EQ(same, n);
         gpu_free(g, bx);

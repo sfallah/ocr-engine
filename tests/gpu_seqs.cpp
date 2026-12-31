@@ -173,7 +173,7 @@ void growing(const std::string & lm, const std::string & mm, const std::string &
     engine_close(e);
 }
 
-void model(const std::string & lm, const std::string & mm, const std::string & eval, int kv16, size_t limit) {
+void model(const std::string & lm, const std::string & mm, const std::string & eval, int kv16, size_t limit, uint32_t places) {
     std::string err;
     dec_seq_start = routed(lm) ? 64 : 4096;
     engine * e = engine_open(lm, mm, 0, err, kv16);
@@ -206,8 +206,8 @@ void model(const std::string & lm, const std::string & mm, const std::string & e
     std::vector<const page *> mix, many;
     for (int k = 0; k < 2; k++) for (const page & p : pages) mix.push_back(&p);
     for (int k = 0; k < 5; k++) for (const page & p : pages) many.push_back(&p);
-    together(e, mix, 6, limit, true);                        // places taken over by the next page
-    together(e, many, 20, std::min<size_t>(limit, 40), true);   // past the 16 rows of the small tiles
+    together(e, mix, std::min(places, 6u), limit, true);                        // places taken over by the next page
+    together(e, many, places, std::min<size_t>(limit, 40), true);   // 20: past the 16 rows of the small tiles
     engine_close(e);
 }
 
@@ -270,6 +270,7 @@ int main(int argc, char ** argv) {
     const std::string ds = m + "deepseek-ai/", bd = m + "baidu/";
     const size_t limit = argc > 3 ? atoi(argv[3]) : 4096;
     const std::string only = argc > 4 ? argv[4] : "";
+    const uint32_t places = argc > 5 ? atoi(argv[5]) : 20;   // fewer for a card with little memory
     if (argc > 6) {   // <limit> <decoder> <folder> <pages> [places ...]; limit > 0: the first 150 steps only
         std::vector<uint32_t> places;
         for (int i = 7; i < argc; i++) places.push_back(atoi(argv[i]));
@@ -284,12 +285,12 @@ int main(int argc, char ** argv) {
         growing(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1);
         growing(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0);
     }
-    if (want("v1")) model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
-    if (only == "v1-f32") model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 0, limit);
-    if (want("unlimited")) model(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1, limit);
-    if (want("unlimited2")) model(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0, limit);
-    if (want("unlimited2-f16")) model(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 1, std::min<size_t>(limit, 400));
+    if (want("v1")) model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit, places);
+    if (only == "v1-f32") model(ds + "deepseek-ocr-bf16.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 0, limit, places);
+    if (want("unlimited")) model(bd + "unlimited-ocr-bf16.gguf", bd + "mmproj-unlimited-ocr-bf16.gguf", eval, 1, limit, places);
+    if (want("unlimited2")) model(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0, limit, places);
+    if (want("unlimited2-f16")) model(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 1, std::min<size_t>(limit, 400), places);
     if (only == "unlimited2-growing") growing(bd + "unlimited-ocr-2-bf16.gguf", bd + "mmproj-unlimited-ocr-2-bf16.gguf", eval, 0);
-    if (want("v1-q4m")) model(ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit);
+    if (want("v1-q4m")) model(ds + "deepseek-ocr-q4m.gguf", ds + "mmproj-deepseek-ocr-bf16.gguf", eval, 1, limit, places);
     return test_result("gpu_seqs");
 }

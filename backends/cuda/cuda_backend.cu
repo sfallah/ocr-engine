@@ -8,10 +8,16 @@
 
 namespace eng {
 
+static __global__ void k_level(int * level) {
+#ifdef __CUDA_ARCH__
+    *level = __CUDA_ARCH__;
+#endif
+}
+
 std::string gpu_arch(gpu * g) {
     cudaDeviceProp p;
     CUDA_CHECK(cudaGetDeviceProperties(&p, g->dev));
-    return "cuda sm_" + std::to_string(p.major * 10 + p.minor);
+    return "cuda sm_" + std::to_string(p.major * 10 + p.minor) + (p.major >= 8 && !tensor_cores(g) ? " fma" : "");
 }
 
 gpu * gpu_open(std::string & err) {
@@ -23,6 +29,13 @@ gpu * gpu_open(std::string & err) {
     CUDA_CHECK(cudaEventCreate(&g->t0));
     CUDA_CHECK(cudaEventCreate(&g->t1));
     g->bufs.push_back(nullptr);
+    int * level;
+    CUDA_CHECK(cudaMalloc(&level, sizeof(int)));
+    k_level<<<1, 1, 0, g->stream>>>(level);
+    CUDA_LAUNCHED();
+    CUDA_CHECK(cudaMemcpyAsync(&g->level, level, sizeof(int), cudaMemcpyDeviceToHost, g->stream));
+    CUDA_CHECK(cudaStreamSynchronize(g->stream));
+    CUDA_CHECK(cudaFree(level));
     return g;
 }
 

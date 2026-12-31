@@ -125,6 +125,8 @@ int main(int argc, char ** argv) {
                 gpu_free(g, b1);
             }
             printf("  step %zu/%zu", same, tried);
+            // on Metal and in CUDA's fma.cuh a matrix product follows one rule: the same bits
+            if (k.op == "linear" || k.op == "lm_head") printf("  bits %016llx", (unsigned long long) fnv1a(got.data(), got.size() * 4));
             CHECK_EQ(same, tried);
             if (k.op == "lm_head") {
                 npy_array am;
@@ -296,7 +298,7 @@ int main(int argc, char ** argv) {
         printf("  the pass again: logits %s (hash %016llx)\n", same ? "bit-identical" : "DIFFERENT", (unsigned long long) hash);
         CHECK(same);
         check_fingerprint("  teacher-forced logits", hash, gpu_arch(g),
-                          { { "metal Apple M3 Max", 0x8ec8e55cc74a2eaeull }, { "cuda sm_89", 0xad7b903ba405de42ull }, { "cuda sm_121", 0xbecb84a227bf2f02ull } });
+                          { { "metal Apple M3 Max", 0x8ec8e55cc74a2eaeull }, { "cuda sm_89", 0xad7b903ba405de42ull }, { "cuda sm_121", 0xbecb84a227bf2f02ull }, { "cuda sm_61", 0xc97e0aed19aa567dull } });
         gpu_free(g, by);
         gpu_free(g, bl);
     }

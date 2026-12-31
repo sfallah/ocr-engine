@@ -11,7 +11,8 @@ Work in progress.
 
 ## Requirements
 
-- Apple silicon with Metal, or an NVIDIA GPU with compute capability 8.0 or newer (Ampere and later) and the CUDA toolkit
+- Apple silicon with Metal, or an NVIDIA GPU with compute capability 5.2 or newer and the CUDA toolkit. Below 7.5
+  (Turing) it has to be CUDA 12, version 13 no longer builds for these cards. See [Older NVIDIA cards](#older-nvidia-cards)
 - CMake 3.20 or newer and a C++17 compiler
 
 ## Build
@@ -207,6 +208,46 @@ Every file holds the rules it was made with (`ocr_engine.quantize.rules`). `--ru
 - Memory: `llama-server` ran with `-c 8192` and reserves that cache at the start; the engine's cache grows with the page.
 - Loss: as in the table above, both files run in this engine. `Q4_K_M` was made without an importance matrix.
 - llama.cpp v1.2.0 runs Unlimited-OCR with full attention, not with the model's sliding window.
+
+## Older NVIDIA cards
+
+Cards below compute capability 8.0 (before Ampere) have no bf16 tensor cores. The engine computes in f32 there, and the
+text is the same.
+
+| Compute capability | Cards | CUDA | |
+|---|---|---|---|
+| 8.0 and newer | Ampere and later | 12 or 13 | tested on 8.9 (RTX 4000 SFF Ada) and 12.1 (DGX Spark) |
+| 7.5 | Turing | 12 or 13 | builds, not tested |
+| 7.0 | Volta | 12 | builds, not tested |
+| 6.1 | Pascal | 12 | tested on a GTX 1080 Ti (11 GB) with CUDA 12.4 |
+| 5.2 | Maxwell | 12 | builds, not tested |
+
+GPU memory on the GTX 1080 Ti:
+
+| | bf16 | `q4m` |
+|---|---|---|
+| DeepSeek-OCR, one page | 7.5 GiB | 3.8 GiB |
+| DeepSeek-OCR, 4 pages together | 9.8 GiB | 6.1 GiB |
+| DeepSeek-OCR-2, one page | 7.7 GiB | not measured |
+| Unlimited-OCR, one page | 8.0 GiB | 4.3 GiB |
+
+Unlimited-OCR-2 fits in bf16 too, we ran documents of up to three pages. With `--out` and `serve`, a page without room
+waits for another to end.
+
+Against llama.cpp v1.2.0 on this card, timed from outside, median of 6 runs:
+
+| | Engine | llama.cpp |
+|---|---|---|
+| DeepSeek-OCR, bf16, one page | 2.4 to 6.7 s | 3.0 to 8.3 s |
+| DeepSeek-OCR-2, bf16, one page | 3.0 to 14.8 s | 4.8 to 15.3 s |
+| Unlimited-OCR, bf16, one page | 4.0 to 17.7 s | 5.9 to 21.1 s |
+| DeepSeek-OCR, `q4m` and `Q4_K_M`, one page | 2.1 to 5.6 s | 2.3 to 4.9 s |
+| Unlimited-OCR, `q4m` and `Q4_K_M`, one page | 3.7 to 15.6 s | 4.0 to 14.3 s |
+| DeepSeek-OCR, bf16, 12 pages, 4 together | 37.3 s | 49.7 s |
+| DeepSeek-OCR, `q4m` and `Q4_K_M`, 12 pages, 4 together | 38.4 s | 29.5 s |
+
+With bf16 the engine is faster on every page. With quantized weights llama.cpp is faster on most pages. `q4m` saves memory
+here, but little time.
 
 ## Tests
 

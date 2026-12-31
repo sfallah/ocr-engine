@@ -195,9 +195,9 @@ inline void attn_launch_grouped(gpu * g, const attn_args & a, uint32_t groups) {
     CUDA_LAUNCHED();
 }
 
-// 128 queries a block where there are enough of them, 64 for the windows and the CLIP tower
+// 128 queries a block where there are enough of them, 64 for the windows, the CLIP tower and older cards (48 KB of shared memory)
 inline void attn_launch(gpu * g, const attn_args & a, uint32_t groups) {
-    const bool big = a.n >= 1024;
+    const bool big = a.n >= 1024 && tensor_cores(g);
     if (a.rel_h) { if (big) attn_launch_bq<true, 128>(g, a, groups); else attn_launch_bq<true, 64>(g, a, groups); }
     else         { if (big) attn_launch_bq<false, 128>(g, a, groups); else attn_launch_bq<false, 64>(g, a, groups); }
 }

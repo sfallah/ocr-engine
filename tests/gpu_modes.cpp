@@ -17,14 +17,14 @@ namespace {
 // as gpu_tiles
 const double tol_table = 2e-6, tol = 1e-5, tol_out = 3e-4;
 
-struct set { const char * name, * file, * mode; uint32_t size; int n_prompt; uint64_t metal, sm121, sm89; };   // fingerprints of proj_out
+struct set { const char * name, * file, * mode; uint32_t size; int n_prompt; uint64_t metal, sm121, sm89, sm61; };   // fingerprints of proj_out
 const set sets[] = {
-    { "v1-tiny-positive", "test-1-positive.png", "tiny", 512, 78, 0x65a9db06b9967454ull, 0x4ea9450f9a3ea23cull, 0x49b67354ace46f70ull },
-    { "v1-tiny-grid", "test-multi-grid.jpg", "tiny", 512, 78, 0xa3d2d4c39bb65cdaull, 0xf6df4c7e04d84eaaull, 0x8e0e06fad382ad1cull },
-    { "v1-small-positive", "test-1-positive.png", "small", 640, 116, 0x736b5d5d35d52254ull, 0xb7118f903bd3aae5ull, 0x3366d9aa63dd854dull },
-    { "v1-small-grid", "test-multi-grid.jpg", "small", 640, 116, 0x6785a79db9665deaull, 0xc3ea33e7fe29f975ull, 0x1b0736f020326cf1ull },
-    { "v1-large-grid", "test-multi-grid.jpg", "large", 1280, 426, 0x1e4bb61a517ddb5full, 0xbba22dae92d40893ull, 0xb860c81ac7858f32ull },
-    { "v1-large-tables", "paper-tables.png", "large", 1280, 426, 0x09f08db3626f2223ull, 0x585e83cd1e2e7b0full, 0x30029b8a5244b8f5ull },
+    { "v1-tiny-positive", "test-1-positive.png", "tiny", 512, 78, 0x65a9db06b9967454ull, 0x4ea9450f9a3ea23cull, 0x49b67354ace46f70ull, 0x0d194109e06841a6ull },
+    { "v1-tiny-grid", "test-multi-grid.jpg", "tiny", 512, 78, 0xa3d2d4c39bb65cdaull, 0xf6df4c7e04d84eaaull, 0x8e0e06fad382ad1cull, 0xf2c3cdd22226c438ull },
+    { "v1-small-positive", "test-1-positive.png", "small", 640, 116, 0x736b5d5d35d52254ull, 0xb7118f903bd3aae5ull, 0x3366d9aa63dd854dull, 0x352b815b25de6255ull },
+    { "v1-small-grid", "test-multi-grid.jpg", "small", 640, 116, 0x6785a79db9665deaull, 0xc3ea33e7fe29f975ull, 0x1b0736f020326cf1ull, 0x47bbe903cc0015c3ull },
+    { "v1-large-grid", "test-multi-grid.jpg", "large", 1280, 426, 0x1e4bb61a517ddb5full, 0xbba22dae92d40893ull, 0xb860c81ac7858f32ull, 0xaaaf4ae766b7761full },
+    { "v1-large-tables", "paper-tables.png", "large", 1280, 426, 0x09f08db3626f2223ull, 0x585e83cd1e2e7b0full, 0x30029b8a5244b8f5ull, 0x7134d4b7ac2fcb40ull },
 };
 
 std::string numbered(const char * prefix, size_t i, const char * suffix) {
@@ -158,7 +158,7 @@ void encoder(op_env & env, const set & t, const std::string & goldens) {
     CHECK(chained.back().rel <= tol_out);
     std::vector<float> got(st.back().hf.size());
     gpu_read(g, out, got.data(), got.size() * 4);
-    check_fingerprint("  proj_out", fnv1a(got.data(), got.size() * 4), gpu_arch(g), { { "metal Apple M3 Max", t.metal }, { "cuda sm_121", t.sm121 }, { "cuda sm_89", t.sm89 } });
+    check_fingerprint("  proj_out", fnv1a(got.data(), got.size() * 4), gpu_arch(g), { { "metal Apple M3 Max", t.metal }, { "cuda sm_121", t.sm121 }, { "cuda sm_89", t.sm89 }, { "cuda sm_61", t.sm61 } });
 
     // the pixels of the image file, as the engine makes them
     image_u8 img;

@@ -20,7 +20,7 @@
 // The tiled kernels of a prefill run the chains one after the other over key blocks; a decode step runs them in
 // parallel and adds them in a second kernel. Keys that are not the query's are skipped, never multiplied by zero.
 //
-// Block-quantized weights have kernels and a summation order of their own: quant.cuh.
+// Block-quantized weights have kernels and a summation order of their own: quant.cuh. So have cards without tensor cores: fma.cuh.
 //
 // Elementwise arithmetic is written with the _rn intrinsics where a contraction would change the bits between the
 // kernel of a prefill and that of a step.
@@ -91,21 +91,41 @@ __device__ __forceinline__ void split(float x, uint32_t (&p)[PIECES]) {
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if HAS_MMA
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void * p) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
+#if HAS_MMA
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cp_async16(void * dst, const void * src) {
     const uint32_t d = (uint32_t) __cvta_generic_to_shared(dst);
+#if HAS_MMA
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+#else
+    __trap();
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void cp_commit() {
+#if HAS_MMA
+    asm volatile("cp.async.commit_group;\n");
+#endif
+}
+template <int N> __device__ __forceinline__ void cp_wait() {
+#if HAS_MMA
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 
 // A step of 16 inputs is the pieces lo to hi into a zeroed fragment, which is then added to the f32 sum. The kernels
 // issue the steps of many fragments piece by piece, so the tensor core is not waiting on one chain.
@@ -1277,6 +1297,7 @@ __global__ void k_argmax_final(const float * PV, const uint32_t * PI, uint32_t *
 }
 
 #include "quant.cuh"
+#include "fma.cuh"
 
 } // namespace
 
@@ -1415,9 +1436,10 @@ static const float * group_sums(dec_ops * o, gbuf x, uint32_t type, uint32_t n, 
 
 // y[k][n_out] = x[k] . w[k] for the slots k of a decode step, x[k] = x + k * x_stride; w[k] is matrix sel[k] of the stack, or k
 static void dots_step(gpu * g, const float * x, uint32_t x_stride, gweight w, const uint32_t * sel, float * y, uint32_t n_in, uint32_t n_out, uint32_t slots) {
-    if (w.type != TENSOR_BF16) {
+    if (w.type != TENSOR_BF16 || !tensor_cores(g)) {
         q_step_args a = {};
         a.x = x; a.x_stride = x_stride; a.n_out = n_out; a.w = cuda_ptr<uint8_t>(g, w.b); a.sel = sel; a.y = y;
+        if (!tensor_cores(g)) { fma_step(g, w.type, a, n_in, slots); return; }
         with_quant(w.type, [&](auto q) { launch_q_step<decltype(q)>(g, a, n_in, slots); });
         return;
     }
@@ -1431,6 +1453,7 @@ static void q_linear_step(dec_ops * o, gbuf x, const float * gamma, gweight w, g
     gpu * g = o->g;
     q_step_args a = {};
     a.x = cuda_ptr(g, x); a.n_out = n_out; a.gamma = gamma; a.eps = o->dm.eps; a.w = cuda_ptr<uint8_t>(g, w.b); a.y = cuda_ptr(g, y); a.r = r;
+    if (!tensor_cores(g)) { fma_step(g, w.type, a, n_in, 1); return; }
     with_quant(w.type, [&](auto q) { launch_q_step<decltype(q)>(g, a, n_in, 1); });
 }
 
@@ -1447,6 +1470,7 @@ static void linears(dec_ops * o, gbuf x, const gweight * w, const gbuf * y, uint
         uint32_t k = 0;
         for (uint32_t j = i; j < m; j++)
             if (w[j].type == w[i].type) { a.w[k] = cuda_ptr<void>(g, w[j].b); a.y[k++] = cuda_ptr(g, y[j]); done[j] = true; }
+        if (!tensor_cores(g)) { fma_mm(g, w[i].type, xp, a, k, r, n, n_in, n_out, tile, info, cuda_ptr<uint32_t>(g, o->cnt), tr); continue; }
         if (w[i].type == TENSOR_BF16) { gemm(g, xp, a, k, r, n, n_in, n_out, tr != 0, tile, info, tr); continue; }
         if (!sums) sums = group_sums(o, x, w[i].type, n, n_in, info);
         with_quant(w[i].type, [&](auto q) {
@@ -1463,7 +1487,7 @@ void op_dec_linear(dec_ops * o, gbuf x, gweight w, gbuf y, gbuf r, uint32_t n, u
     gpu * g = o->g;
     const float * rp = r.id ? cuda_ptr(g, r) : nullptr;
     if (n > 1) { linears(o, x, &w, &y, 1, rp, n, n_in, n_out); return; }
-    if (w.type != TENSOR_BF16) { q_linear_step(o, x, nullptr, w, y, rp, n_in, n_out); return; }
+    if (w.type != TENSOR_BF16 || !tensor_cores(g)) { q_linear_step(o, x, nullptr, w, y, rp, n_in, n_out); return; }
     gemv_args a = {};
     a.w[0] = cuda_ptr<uint16_t>(g, w.b);
     a.y[0] = cuda_ptr(g, y);
@@ -1509,7 +1533,7 @@ void op_dec_rmsnorm(dec_ops * o, gbuf x, gweight gamma, gbuf y, uint32_t n) {
 static void q_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, const gweight (&w)[3], gbuf tab, gbuf q, gbuf k, gbuf v, uint32_t pos) {
     gpu * g = o->g;
     const uint32_t c = o->dm.n_embd, hd = c / o->dm.n_head;
-    if (w[0].type == TENSOR_BF16 || w[1].type == TENSOR_BF16 || w[2].type == TENSOR_BF16) {
+    if (!tensor_cores(g) || w[0].type == TENSOR_BF16 || w[1].type == TENSOR_BF16 || w[2].type == TENSOR_BF16) {
         const bool f16 = o->dm.kv_f16;
         const gbuf ky = f16 ? o->mix_k : k, vy = f16 ? o->mix_v : v;
         op_dec_rmsnorm(o, x, gamma, xn, 1);
@@ -1536,7 +1560,7 @@ static void q_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, const gw
 }
 
 void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, gweight wq, gweight wk, gweight wv, gbuf tab, gbuf q, gbuf k, gbuf v, uint32_t pos) {
-    if (wq.type != TENSOR_BF16 || wk.type != TENSOR_BF16 || wv.type != TENSOR_BF16) { q_attn_in_step(o, x, gamma, xn, { wq, wk, wv }, tab, q, k, v, pos); return; }
+    if (!tensor_cores(o->g) || wq.type != TENSOR_BF16 || wk.type != TENSOR_BF16 || wv.type != TENSOR_BF16) { q_attn_in_step(o, x, gamma, xn, { wq, wk, wv }, tab, q, k, v, pos); return; }
     gpu * g = o->g;
     const uint32_t c = o->dm.n_embd, hd = c / o->dm.n_head;
     const dim3 grid(3 * (c / MV_R)), block(32);
@@ -1553,7 +1577,7 @@ void op_dec_attn_in_step(dec_ops * o, gbuf x, gweight gamma, gbuf xn, gweight wq
 
 void op_dec_norm_linear_step(dec_ops * o, gbuf x, gweight gamma, gbuf, gweight w, gbuf y, uint32_t n_out) {
     gpu * g = o->g;
-    if (w.type != TENSOR_BF16) { q_linear_step(o, x, cuda_ptr(g, gamma.b), w, y, nullptr, o->dm.n_embd, n_out); return; }
+    if (w.type != TENSOR_BF16 || !tensor_cores(g)) { q_linear_step(o, x, cuda_ptr(g, gamma.b), w, y, nullptr, o->dm.n_embd, n_out); return; }
     gemv_args a = {};
     a.w[0] = cuda_ptr<uint16_t>(g, w.b);
     a.y[0] = cuda_ptr(g, y);
@@ -1690,7 +1714,7 @@ void op_dec_swiglu(dec_ops * o, gbuf gt, gbuf u, gbuf y, size_t rows, uint32_t c
 static void q_ffn_in_step(dec_ops * o, gbuf x, gweight wu, gweight wg, const uint32_t * sel, float * a, uint32_t n_in, uint32_t rows, uint32_t slots) {
     gpu * g = o->g;
     if (!slots) return;
-    if (wu.type == wg.type && wu.type != TENSOR_BF16) {
+    if (wu.type == wg.type && wu.type != TENSOR_BF16 && tensor_cores(g)) {
         with_quant(wu.type, [&](auto q) { launch_q_ffn_in<decltype(q)>(g, cuda_ptr(g, x), cuda_ptr<uint8_t>(g, wu.b), cuda_ptr<uint8_t>(g, wg.b), sel, a, n_in, rows, slots); });
         return;
     }
@@ -1706,7 +1730,7 @@ static void q_ffn_in_step(dec_ops * o, gbuf x, gweight wu, gweight wg, const uin
 void op_dec_ffn_in_step(dec_ops * o, gbuf x, gweight wu_e, gweight wg_e, gweight wu, gweight wg, gbuf sel, gbuf a,
                         uint32_t n_in, uint32_t rows, uint32_t n_routed, uint32_t n_slots) {
     gpu * g = o->g;
-    if (wu.type != TENSOR_BF16 || wg.type != TENSOR_BF16 || (n_routed && (wu_e.type != TENSOR_BF16 || wg_e.type != TENSOR_BF16))) {
+    if (!tensor_cores(g) || wu.type != TENSOR_BF16 || wg.type != TENSOR_BF16 || (n_routed && (wu_e.type != TENSOR_BF16 || wg_e.type != TENSOR_BF16))) {
         q_ffn_in_step(o, x, wu_e, wg_e, cuda_ptr<uint32_t>(g, sel), cuda_ptr(g, a), n_in, rows, n_routed);
         q_ffn_in_step(o, x, wu, wg, nullptr, cuda_ptr(g, a) + (size_t) n_routed * rows, n_in, rows, n_slots - n_routed);
         return;
@@ -1723,7 +1747,7 @@ void op_dec_moe_out_step(dec_ops * o, gbuf a, gweight wd_e, gweight wd, gbuf sel
     const uint32_t c = o->dm.n_embd, nu = o->dm.n_used;
     require(n_ff % MV_KC == 0 && n_ffs % MV_KC == 0 && n_ffs >= n_ff && c % MD_R == 0, "a MoE shape the step kernels do not take");
     float * D = cuda_ptr(g, o->dots);
-    if (wd_e.type == TENSOR_BF16 && wd.type == TENSOR_BF16) {
+    if (wd_e.type == TENSOR_BF16 && wd.type == TENSOR_BF16 && tensor_cores(g)) {
         pdl_launch(g, k_moe_dots_step, dim3(c / MD_R, nu + 1), dim3(32), pieces_bytes(n_ffs) + (size_t) MV_NS * MD_R * MV_LD * 4, cuda_ptr(g, a), cuda_ptr<uint16_t>(g, wd_e.b), cuda_ptr<uint16_t>(g, wd.b),
             cuda_ptr<uint32_t>(g, sel), D, n_ff, n_ffs, c, nu);
         CUDA_LAUNCHED();

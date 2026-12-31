@@ -17,6 +17,7 @@ namespace eng {
 
 struct gpu {
     int                  dev = 0;
+    int                  level = 0;         // __CUDA_ARCH__ of the kernels the driver chose for this card
     cudaStream_t         stream = nullptr;
     cudaEvent_t          t0 = nullptr, t1 = nullptr;
     bool                 pending = false;   // work queued since the last sync
@@ -43,6 +44,20 @@ template <typename T = float> inline T * cuda_ptr(gpu * g, gbuf b) { return (T *
 // check a launch at once, so an error names the op that caused it
 #define CUDA_LAUNCHED() CUDA_CHECK(cudaGetLastError())
 
+// The matrix kernels on tensor cores need bf16 mma.sync and cp.async (compute capability 8.0). Code for older cards has
+// neither and takes the kernels of plain f32 arithmetic, which stay below 48 KB of shared memory. OCR_MMA=0 takes them
+// on any card. A tensor-core kernel launched on an older card traps.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define HAS_MMA 1
+#else
+#define HAS_MMA 0
+#endif
+
+inline bool tensor_cores(const gpu * g) {
+    static const bool off = [] { const char * e = getenv("OCR_MMA"); return e && atoi(e) == 0; }();
+    return g->level >= 800 && !off;
+}
+
 // PDL (programmatic dependent launch, Hopper and newer): a kernel launched with pdl_launch starts while the kernel
 // before it ends, so its launch and set-up overlap that kernel's last blocks. It must call pdl_wait() before it
 // touches memory, which returns once the kernel before has finished. Order and results do not change.
@@ -56,13 +71,8 @@ __device__ __forceinline__ void pdl_wait() {
 }
 
 inline bool pdl_on(gpu * g) {   // OCR_PDL=0 turns it off
-    static const bool on = [g] {
-        int major = 0;
-        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, g->dev));
-        const char * e = getenv("OCR_PDL");
-        return major >= 9 && !(e && atoi(e) == 0);
-    }();
-    return on;
+    static const bool off = [] { const char * e = getenv("OCR_PDL"); return e && atoi(e) == 0; }();
+    return g->level >= 900 && !off;
 }
 
 template <typename... P, typename... A>

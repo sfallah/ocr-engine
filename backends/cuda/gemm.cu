@@ -11,7 +11,8 @@
 //   3 pieces (all of x)      7.1e-7 / 3.5e-6 / 1.5e-5 / 1.9e-5   18.9 TFLOP/s
 //   FFMA, one fma chain      2.8e-6 / 4.0e-6 / 2.6e-5 / 2.6e-5   11.2 TFLOP/s
 // Two pieces are as close to the references as the exact f32 chain, gate by gate, and the fastest; that is the build.
-// f32 weights (the SAM convolutions): the FFMA tiled kernel, one fma chain per output in input order.
+// f32 weights (the SAM convolutions), and bf16 ones without tensor cores: the FFMA tiled kernel, one fma chain per
+// output in input order.
 //
 // Both are batch-invariant: an output is the same sequence of operations on its own row of x and column of W,
 // whatever n is, wherever the row sits in the batch, and whatever tile shape covers it.
@@ -25,9 +26,16 @@ namespace {
 
 constexpr int PIECES = 2;
 
-// ---- FFMA tiled kernel for f32 weights: 128 x 128 outputs per block, 8 x 8 per thread, 8 inputs per step
+// ---- FFMA tiled kernel: 128 x 128 outputs per block, 8 x 8 per thread, 8 inputs per step
 
-__global__ void __launch_bounds__(256) k_gemm_ffma(const float * __restrict__ X, const float * __restrict__ W, float * __restrict__ Y,
+__device__ inline float4 load4(const float * p) { return *(const float4 *) p; }
+__device__ inline float4 load4(const uint16_t * p) {
+    const uint2 v = *(const uint2 *) p;
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u), __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256) k_gemm_ffma(const float * __restrict__ X, const T * __restrict__ W, float * __restrict__ Y,
                                                     uint32_t n, uint32_t n_in, uint32_t n_out) {
     constexpr int BM = 128, BN = 128, BK = 8;
     __shared__ __align__(16) float As[BK][BM];
@@ -43,7 +51,7 @@ __global__ void __launch_bounds__(256) k_gemm_ffma(const float * __restrict__ X,
     for (uint32_t k0 = 0; k0 < n_in; k0 += BK) {
         const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const float4 a = m0 + lr < n ? *(const float4 *) (X + (size_t) (m0 + lr) * n_in + k0 + lk) : zero;
-        const float4 b = o0 + lr < n_out ? *(const float4 *) (W + (size_t) (o0 + lr) * n_in + k0 + lk) : zero;
+        const float4 b = o0 + lr < n_out ? load4(W + (size_t) (o0 + lr) * n_in + k0 + lk) : zero;
         __syncthreads();
         As[lk][lr] = a.x; As[lk + 1][lr] = a.y; As[lk + 2][lr] = a.z; As[lk + 3][lr] = a.w;
         Bs[lk][lr] = b.x; Bs[lk + 1][lr] = b.y; Bs[lk + 2][lr] = b.z; Bs[lk + 3][lr] = b.w;
@@ -89,12 +97,20 @@ __device__ inline void split(float x, uint32_t (&p)[PIECES]) {
 
 __device__ inline void ldmatrix_x4(uint32_t (&r)[4], const void * p) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
+#if HAS_MMA
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    __trap();
+#endif
 }
 
 __device__ inline void mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if HAS_MMA
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    __trap();
+#endif
 }
 
 // BM x BN outputs per block of WM x WN warps, 32 inputs per stage; the next stage is loaded into registers while
@@ -205,8 +221,11 @@ void op_gemm(gpu * g, gbuf x, gweight w, gbuf y, uint32_t n, uint32_t n_in, uint
     cudaStream_t s = cuda_stream(g);
     const float * px = cuda_ptr(g, x);
     float * py = cuda_ptr(g, y);
+    const dim3 tiles((n_out + 127) / 128, (n + 127) / 128);
     if (w.type == TENSOR_F32) {
-        k_gemm_ffma<<<dim3((n_out + 127) / 128, (n + 127) / 128), 256, 0, s>>>(px, cuda_ptr(g, w.b), py, n, n_in, n_out);
+        k_gemm_ffma<<<tiles, 256, 0, s>>>(px, (const float *) cuda_ptr(g, w.b), py, n, n_in, n_out);
+    } else if (!tensor_cores(g)) {
+        k_gemm_ffma<<<tiles, 256, 0, s>>>(px, (const uint16_t *) cuda_ptr<uint16_t>(g, w.b), py, n, n_in, n_out);
     } else if (n >= 1024) {   // smaller tiles where 128 x 128 would leave most of the GPU idle (the CLIP tower)
         k_gemm_mma<128, 128, 2, 4><<<dim3((n_out + 127) / 128, (n + 127) / 128), 256, 0, s>>>(px, cuda_ptr<uint16_t>(g, w.b), py, n, n_in, n_out);
     } else {
