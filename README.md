@@ -136,8 +136,7 @@ The ranges run over the four models. Speed: against bf16 on the same machine, tw
 outside. Loss: mean KL divergence from bf16 x 1000, on 34 pages (and 3 documents for the Unlimited-OCR models). On the
 M3 Max `q6` is about as fast as `q8`.
 
-GPU memory for one page on the RTX 4000 (SFF Ada, 20 GB): about 4 GiB with `q4m` instead of 7.5 with bf16;
-Unlimited-OCR-2 7.3 instead of 11.
+GPU memory for one page on the RTX 4000 (SFF Ada, 20 GB): 3.8 to 4.4 GiB with `q4m` instead of 7.5 to 8.0 with bf16.
 
 ### Which file for what
 
@@ -228,10 +227,11 @@ GPU memory on the GTX 1080 Ti:
 |---|---|---|
 | DeepSeek-OCR, one page | 7.5 GiB | 3.8 GiB |
 | DeepSeek-OCR, 4 pages together | 9.8 GiB | 6.1 GiB |
-| DeepSeek-OCR-2, one page | 7.7 GiB | not measured |
+| DeepSeek-OCR-2, one page | 7.7 GiB | 4.0 GiB |
 | Unlimited-OCR, one page | 8.0 GiB | 4.3 GiB |
+| Unlimited-OCR-2, one page | 7.5 GiB | 3.8 GiB |
 
-Unlimited-OCR-2 fits in bf16 too, we ran documents of up to three pages. With `--out` and `serve`, a page without room
+With Unlimited-OCR-2 in bf16 we ran documents of up to three pages. With `--out` and `serve`, a page without room
 waits for another to end.
 
 Against llama.cpp v1.2.0 on this card, timed from outside, median of 6 runs:
